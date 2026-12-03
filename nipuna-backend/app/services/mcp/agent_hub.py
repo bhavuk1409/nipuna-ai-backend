@@ -39,16 +39,17 @@ class AgentHub:
 
     async def send_tool_call(
         self,
-        org_id: UUID,
+        org_id: UUID | str,
         provider: str,
         action: str,
         params: dict[str, Any],
         call_id: str,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
+        target_org_id = UUID(org_id) if isinstance(org_id, str) else org_id
         connection = None
         for conn in self._connections.values():
-            if conn.org_id == org_id and provider.lower() in conn.capabilities:
+            if conn.org_id == target_org_id and provider.lower() in conn.capabilities:
                 connection = conn
                 break
 

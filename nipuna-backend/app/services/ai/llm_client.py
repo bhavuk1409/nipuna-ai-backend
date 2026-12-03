@@ -15,10 +15,24 @@ class LLMResponse:
     tokens_used: int
 
 
+_DEPRECATED_GROQ_MODELS = {
+    "llama-3.3-70b-versatile",
+    "llama-3.1-70b-versatile",
+    "llama-3.1-8b-instant",
+    "llama3-70b-8192",
+}
+
+
 class LLMClient:
     def __init__(self) -> None:
         self._settings = get_settings()
         self._provider: str | None = None
+
+    def _effective_groq_model(self) -> str:
+        configured = (self._settings.groq_model or "").strip()
+        if not configured or configured in _DEPRECATED_GROQ_MODELS:
+            return "openai/gpt-oss-120b"
+        return configured
 
     @property
     def provider(self) -> str:
@@ -51,7 +65,7 @@ class LLMClient:
         import httpx
 
         api_key = self._settings.groq_api_key
-        model = self._settings.groq_model or "llama-3.3-70b-versatile"
+        model = self._effective_groq_model()
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
@@ -109,7 +123,7 @@ class LLMClient:
         import httpx
 
         api_key = self._settings.groq_api_key
-        model = self._settings.groq_model or "llama-3.3-70b-versatile"
+        model = self._effective_groq_model()
 
         payload: dict[str, Any] = {"model": model, "messages": messages}
         if tools:

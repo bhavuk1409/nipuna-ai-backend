@@ -36,6 +36,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.database import get_db
 from app.dependencies import get_current_org, get_current_user
@@ -205,7 +206,9 @@ async def _load_conversation_for_org(
     conv_id: uuid.UUID,
 ) -> Conversation | None:
     res = await db.execute(
-        select(Conversation).where(
+        select(Conversation)
+        .options(selectinload(Conversation.agent))
+        .where(
             Conversation.id == conv_id,
             Conversation.org_id == org_id,
         )
@@ -276,7 +279,7 @@ async def list_conversations(
     # Nulls are tricky in ORDER BY — pin them last explicitly. On
     # SQLite the NULLS LAST clause is also supported (3.30+).
     from sqlalchemy import nulls_last
-    stmt = stmt.order_by(
+    stmt = stmt.options(selectinload(Conversation.agent)).order_by(
         nulls_last(Conversation.last_message_at.desc()),
         Conversation.id.desc(),
     ).limit(limit + 1)
@@ -369,6 +372,7 @@ async def update_conversation(
         metadata={"conversation_id": str(conv.id), "fields": list(body.model_dump(exclude_unset=True).keys())},
     )
     await db.commit()
+    conv = await _load_conversation_for_org(db, org_id=org.id, conv_id=conv_id) or conv
     return _summary_from(conv, counts.get(conv.id, 0))
 
 

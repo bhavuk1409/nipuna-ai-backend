@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     sentry_dsn: str | None = Field(default=None, alias="SENTRY_DSN")
     encryption_key: str | None = Field(default=None, alias="ENCRYPTION_KEY")
     llm_provider: str = Field(default="groq", alias="LLM_PROVIDER")
-    groq_model: str = Field(default="llama-3.3-70b-versatile", alias="GROQ_MODEL")
+    groq_model: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
     opensearch_endpoint: str | None = Field(default=None, alias="OPENSEARCH_ENDPOINT")
     gstn_api_key: str | None = Field(default=None, alias="GSTN_API_KEY")
     frontend_url: str = Field(default="http://localhost:5173", alias="FRONTEND_URL")

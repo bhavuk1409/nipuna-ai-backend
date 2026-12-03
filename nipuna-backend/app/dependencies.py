@@ -388,27 +388,23 @@ async def resolve_current_user(token: Optional[str], db: AsyncSession) -> User:
                         user.email, user.active_org_id,
                     )
 
-        # If the user has no active memberships at all, deny access.
-        # We allow the case where the user has at least one pending
-        # membership — they're in the middle of accepting an invite,
-        # and the explicit `/team/accept` flow is the way forward.
-        # (The `OrganizationMember.status` column is the source of
-        # truth — the legacy `User.status` column was dropped in
-        # step 8.)
-        active_count = (await db.execute(
+        # If the user has memberships, ensure at least one is active or
+        # pending (invited). Users with zero memberships at all are in the
+        # middle of sign-up/onboarding and must be allowed to reach
+        # `/auth/me` and `/auth/register-workspace` to create their workspace.
+        any_membership = (await db.execute(
             select(OrganizationMember.id).where(
                 OrganizationMember.user_id == user.id,
-                OrganizationMember.status == "active",
             ).limit(1)
         )).scalar_one_or_none()
-        if active_count is None:
-            pending_count = (await db.execute(
+        if any_membership is not None:
+            active_or_pending = (await db.execute(
                 select(OrganizationMember.id).where(
                     OrganizationMember.user_id == user.id,
-                    OrganizationMember.status == "pending",
+                    OrganizationMember.status.in_(["active", "pending"]),
                 ).limit(1)
             )).scalar_one_or_none()
-            if pending_count is None:
+            if active_or_pending is None:
                 raise HTTPException(status_code=403, detail="User account is suspended")
 
     if user is None:

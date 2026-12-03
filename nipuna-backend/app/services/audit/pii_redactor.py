@@ -88,7 +88,7 @@ def _apply(text: str, regex: re.Pattern[str], replacement: str, types: list[str]
     return regex.sub(_sub, text)
 
 
-def redact(text: str | None) -> RedactionResult:
+def redact(text: str | None, *, redact_emails: bool = True) -> RedactionResult:
     """Return the redacted text and the list of PII kinds replaced.
 
     Idempotent: redacting an already-redacted string is a no-op.
@@ -107,7 +107,8 @@ def redact(text: str | None) -> RedactionResult:
     out = _apply(out, _GSTIN_RE, GSTIN_REPLACEMENT, types)
     out = _apply(out, _US_PHONE_RE, PHONE_REPLACEMENT, types)
     out = _apply(out, _INDIAN_PHONE_RE, PHONE_REPLACEMENT, types)
-    out = _apply(out, _EMAIL_RE, EMAIL_REPLACEMENT, types)
+    if redact_emails:
+        out = _apply(out, _EMAIL_RE, EMAIL_REPLACEMENT, types)
     # Cards last: the pattern is the noisiest and we only run it on
     # long digit runs that survived everything above.
     out = _apply(out, _CARD_RE, CARD_REPLACEMENT, types)

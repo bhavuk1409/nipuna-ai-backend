@@ -86,13 +86,13 @@ from app.services.mcp.gateway import execute_tool, get_available_tools_for_org
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_RESULT_CHARS = 4000
+MAX_TOOL_RESULT_CHARS = 10000
 HISTORY_WINDOW = 20
 NATIVE_PROVIDERS = {"TALLY", "GSTN"}
 
 # Hard limits to avoid 413 Payload Too Large from Groq
 MAX_TOOLS_PER_PROVIDER = 6
-MAX_TOOLS_TOTAL = 18
+MAX_TOOLS_TOTAL = 24
 MAX_DESCRIPTION_CHARS = 125
 
 # Fields allowed in a JSON Schema property
@@ -138,6 +138,15 @@ def _sanitize_property(prop: dict) -> dict:
 
     clean = {k: v for k, v in prop.items() if k in _ALLOWED_PROPERTY_KEYS}
 
+    # Normalize nullable type lists like ["string", "null"] for Groq/OpenAI strict JSON Schema
+    raw_type = clean.get("type")
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if t != "null"]
+        clean["type"] = non_null[0] if non_null else "string"
+
+    if clean.get("type") == "array" and "items" not in clean:
+        clean["items"] = {"type": "string"}
+
     if "properties" in clean and isinstance(clean["properties"], dict):
         clean["properties"] = {
             pk: _sanitize_property(pv)
@@ -155,10 +164,14 @@ def _sanitize_property(prop: dict) -> dict:
 
     for comb in ("anyOf", "oneOf"):
         if comb in clean and isinstance(clean[comb], list):
-            clean[comb] = [
+            sanitized_opts = [
                 _sanitize_property(item) if isinstance(item, dict) else item
                 for item in clean[comb]
             ]
+            clean[comb] = sanitized_opts
+
+    if not clean.get("type") and "anyOf" not in clean and "oneOf" not in clean:
+        clean["type"] = "object" if "properties" in clean else "string"
 
     return clean
 
@@ -168,17 +181,39 @@ def _sanitize_parameters(params: dict) -> dict:
         return {"type": "object", "properties": {}}
 
     result: dict = {"type": params.get("type", "object")}
+    req_list = [r for r in (params.get("required") or []) if isinstance(r, str)]
+    req_set = set(req_list)
 
-    if "properties" in params:
-        result["properties"] = {
-            k: _sanitize_property(v)
-            for k, v in params["properties"].items()
-        }
+    if "properties" in params and isinstance(params["properties"], dict):
+        sanitized_props: dict = {}
+        for k, v in params["properties"].items():
+            clean_prop = _sanitize_property(v)
+            # Many Groq tool-calling models (e.g. gpt-oss-120b) emit explicit `null` for
+            # non-required optional parameters. Allowing `null` via `anyOf` prevents 400
+            # tool_use_failed validation errors, and `_execute_with_audit` strips `None`.
+            if k not in req_set:
+                desc = clean_prop.get("description")
+                if "anyOf" in clean_prop:
+                    opts = clean_prop["anyOf"]
+                    if not any(isinstance(o, dict) and o.get("type") == "null" for o in opts):
+                        clean_prop["anyOf"] = [*opts, {"type": "null"}]
+                elif "oneOf" in clean_prop:
+                    opts = clean_prop["oneOf"]
+                    if not any(isinstance(o, dict) and o.get("type") == "null" for o in opts):
+                        clean_prop["oneOf"] = [*opts, {"type": "null"}]
+                elif clean_prop.get("type") != "null":
+                    inner = {ik: iv for ik, iv in clean_prop.items() if ik != "description"}
+                    wrapped: dict = {"anyOf": [inner, {"type": "null"}]}
+                    if desc:
+                        wrapped["description"] = desc
+                    clean_prop = wrapped
+            sanitized_props[k] = clean_prop
+        result["properties"] = sanitized_props
     else:
         result["properties"] = {}
 
-    if "required" in params:
-        result["required"] = [r for r in params["required"] if isinstance(r, str)]
+    if req_list:
+        result["required"] = req_list
 
     return result
 
@@ -243,6 +278,7 @@ class GraphState(TypedDict, total=False):
     # "clarify_first" | "unknown"
     tools: list[dict]
     tool_route_map: dict[str, tuple[str, str]]
+    connected_providers: list[str]
     tool_evidence: dict[str, str]
     # The deterministic route reason — for offline tuning of the
     # regex patterns.
@@ -277,8 +313,9 @@ _SYSTEM_RULES = """\
 RULES (MANDATORY — every response must follow exactly one of these patterns):
 
 1. ANSWER_WITH_EVIDENCE — when you have data from a tool or the knowledge base, \
-lead with the answer in the first sentence. Cite the source for every numeric \
-claim using [SOURCE: tool_name]. Never paraphrase a number.
+lead with the answer in the first sentence. Report every figure accurately from \
+the retrieved data and never paraphrase a number. Name apps naturally (e.g. "Gmail", \
+"Stripe") and never emit raw tags like `[SOURCE: ...]` or internal action slugs.
 2. ASK_CLARIFYING_QUESTION — when the user's question is ambiguous, your \
 response is a single question ending in "?". No data is referenced.
 3. EXPLAIN_WHAT_IS_MISSING — when the requested data is not available from any \
@@ -303,16 +340,19 @@ user — never guess around it.
 
 _SYSTEM_VOICE = """\
 VOICE & TONE:
-- Lead with the answer. The first sentence is the bottom line.
-- Use the user's preferred currency format. Numbers in tables, prose in sentences.
-- Be specific. "₹1,23,456" beats "over a lakh". "3 invoices" beats "a few".
-- Short bullets for multi-part answers. No marketing-speak.
+- Lead with the answer in the first sentence with executive clarity.
+- Use the user's preferred currency format. When Stripe or Razorpay return minor-unit integers (e.g. `amount: 50000` with `currency: "INR"` or `"usd"`), convert to major currency units (÷ 100 → `₹500.00` or `$500.00`).
+- Format Unix timestamps into readable dates and times (e.g., `Dec 3, 2026 · 11:07 UTC`).
+- Present lists of emails, messages, tickets, tasks, deals, meetings, or orders as a clean, scannable numbered list (`**Title/Subject**`, From/Owner, Date, concise summary, and `[Open](url)` link if available). Avoid wide 5-6 column tables that clip horizontally.
+- When drafting or sending emails on behalf of the user (e.g. Gmail send/draft tools), write at an executive standard: specific descriptive subject line, polite personal greeting, concise structured paragraphs or crisp bullets for key figures/dates, explicit next steps with owners/deadlines, and a clean professional sign-off with zero filler or AI self-reference.
+- Keep responses clean and natural: never output HTML (`<!DOCTYPE html>`), raw JSON payloads, `[SOURCE: ...]` tags, internal action slugs, unrequested database IDs, or meta-disclaimers about API responses.
 - Match the tone preference when set (professional, friendly, concise, technical).
 """
 
 _CONNECTED_TOOLS_BLOCK = """\
 CONNECTED INTEGRATIONS: {connected_tools}
-(Use the matching tool when the user's question maps to one of these providers. \
+(This is the live list of connected integrations for this workspace. \
+If the user asks what apps/integrations are connected or whether a listed app is connected, answer directly from this list and optionally verify with its matching tool. \
 If a provider is not listed, you cannot read from it.)
 """
 
@@ -329,9 +369,10 @@ _TOOL_RESULTS_BLOCK = """\
 TOOL RESULTS (your only facts in this turn):
 {tool_evidence}
 
-Cite a tool result with [SOURCE: tool_name] on every line that uses a value \
-from it. If the tool returned an error, surface the error verbatim — do not \
-guess around it.
+Use exact figures and facts from these results. Do NOT write raw `[SOURCE: ...]` \
+tags or internal tool names (e.g. `GMAIL_GET_PROFILE`) in your answer — the UI \
+already displays integration source badges automatically. If a tool returned an \
+error, surface the error clearly — do not guess around it.
 """
 
 _USER_DATA_BLOCK = """\
@@ -375,6 +416,7 @@ def _build_system_prompt_for_state(
     tool_calls_made: int = 0,
     history_turns: int = 0,
     template_id: str = "general_assistant",
+    connected_providers: list[str] | None = None,
 ) -> str:
     """Compose the 9-block system prompt.
 
@@ -383,6 +425,11 @@ def _build_system_prompt_for_state(
     """
     seen: set[str] = set()
     providers: list[str] = []
+    for p in (connected_providers or []):
+        p_up = (p or "").upper()
+        if p_up and p_up not in seen:
+            seen.add(p_up)
+            providers.append(p_up)
     for t in tools:
         p = t.get("provider", "")
         if p and p not in seen:
@@ -402,8 +449,16 @@ def _build_system_prompt_for_state(
         kb_str = "(empty — knowledge base has no matching chunks for this query)"
 
     attachments_str = ""
+    attachments_guide = ""
     if attachments and isinstance(attachments, list):
         attachments_str = "\n\nATTACHMENTS:\n" + "\n\n---\n".join(attachments)
+        attachments_guide = (
+            "ATTACHED FILES PRESENT (READ & ANALYZE DIRECTLY):\n"
+            "- The extracted text/tables/statistics from the user's uploaded file(s) are included in ATTACHMENTS below.\n"
+            "- Base your analysis, calculations, counts, rankings, totals, and quotes directly on that file content.\n"
+            "- Reference the specific file, section, page, sheet, or row naturally (never use `[SOURCE: ...]` debug tags).\n"
+            "- Do NOT claim you cannot read uploaded files, and do NOT invoke external integration tools unless the user explicitly asks to cross-check an external system."
+        )
 
     # Memory block — empty for now; PR4 populates it.
     memory_section = ""
@@ -441,11 +496,15 @@ def _build_system_prompt_for_state(
         _CONNECTED_TOOLS_BLOCK.format(connected_tools=connected_str),
         _KNOWLEDGE_BASE_BLOCK.format(knowledge_base=kb_str),
         _TOOL_RESULTS_BLOCK.format(tool_evidence=evidence_str),
+    ]
+    if attachments_guide:
+        parts.append(attachments_guide)
+    parts.append(
         _USER_DATA_BLOCK.format(
             user_message=user_message,
             attachments_text=attachments_str,
-        ),
-    ]
+        )
+    )
     if memory_section:
         parts.append(memory_section)
     parts.append(context_state)
@@ -484,16 +543,10 @@ def _enforce_grounding_for_state(answer: str, tool_evidence: dict[str, str]) -> 
     if not tool_evidence:
         return answer
 
-    has_citation = bool(re.search(r"\[SOURCE:", answer, re.IGNORECASE))
-    if has_citation:
-        return answer
-
-    footer = "\n\n---\n**Data Sources Used:**"
-    for tool_name, result_str in tool_evidence.items():
-        snippet = result_str[:400] + "..." if len(result_str) > 400 else result_str
-        footer += f"\n\n**[{tool_name}]**\n```\n{snippet}\n```"
-
-    return answer + footer
+    # Frontend already surfaces source pills and the pipeline trace panel below
+    # the message bubble — never dump ugly raw JSON blocks into user-facing prose.
+    _ = re.search(r"\[\s*SOURCE\s*:", answer, re.IGNORECASE)
+    return answer
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -623,7 +676,19 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
     if not isinstance(last_user, str):
         last_user = str(last_user or "")
 
+    has_attachments = bool(state.get("attachments"))
     route = classify_route(last_user)
+    if has_attachments and route.route == "clarify_first":
+        if callback:
+            await callback(StreamEvent(
+                type="thinking",
+                content="Route: direct_answer (attached file content available for direct analysis)",
+            ))
+        return {
+            "route": "direct_answer",
+            "route_reason": "attachments present — analyze attached files directly",
+        }
+
     if callback:
         await callback(StreamEvent(
             type="thinking",
@@ -658,31 +723,54 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
     callback = config.get("configurable", {}).get("stream_callback")
     route = state.get("route", "unknown")
 
+    messages = state.get("messages", [])
+    last_user = next(
+        (m.content for m in reversed(messages) if isinstance(m, HumanMessage)),
+        "",
+    )
+    if not isinstance(last_user, str):
+        last_user = str(last_user or "")
+
     connected_map = {}
     try:
-        connected_map = await get_available_tools_for_org(str(org.id), db)
+        connected_map = await get_available_tools_for_org(str(org.id), db, query=last_user)
+    except TypeError:
+        # Backwards compatibility for tests mocking 2-arg get_available_tools_for_org
+        try:
+            connected_map = await get_available_tools_for_org(str(org.id), db)
+        except Exception as exc:
+            logger.warning("get_available_tools_for_org failed: %s", exc)
     except Exception as exc:
         logger.warning("get_available_tools_for_org failed: %s", exc)
 
     tools: list[dict] = []
     tool_route_map: dict[str, tuple[str, str]] = {}
 
-    # For "rag_only" and "direct_answer" we still build a tool list
-    # (the LLM may decide to call one), but for "direct_answer" we
-    # bias toward no-tool. The single-tool / multi-tool / unknown
-    # routes get the full set.
     if route in ("direct_answer",):
-        # Skip tool loading for the obvious direct path. The LLM
-        # can still see the connected list for context, but no
-        # function schemas are bound.
         logger.info("Route direct_answer — skipping tool load.")
     else:
-        for provider, definitions in connected_map.items():
+        # Prioritize providers explicitly mentioned in the user's query so they
+        # are never crowded out when many integrations are connected.
+        q_lower = last_user.lower()
+        provider_items = list(connected_map.items())
+        provider_items.sort(
+            key=lambda kv: (
+                0 if kv[0].lower().replace("_", " ") in q_lower or kv[0].lower() in q_lower else 1,
+                kv[0],
+            )
+        )
+
+        # Dynamically allocate per-provider slice within MAX_TOOLS_TOTAL
+        per_provider = max(3, min(MAX_TOOLS_PER_PROVIDER, MAX_TOOLS_TOTAL // max(1, len(provider_items))))
+        if len(provider_items) <= 3:
+            per_provider = MAX_TOOLS_PER_PROVIDER
+
+        for provider, definitions in provider_items:
             if len(tools) >= MAX_TOOLS_TOTAL:
                 break
             p = provider.upper()
             if p in NATIVE_PROVIDERS:
-                curated = PROVIDER_TOOLS_MAPPING.get(p, [])[:MAX_TOOLS_PER_PROVIDER]
+                curated = PROVIDER_TOOLS_MAPPING.get(p, [])[:per_provider]
                 for tool in curated:
                     if len(tools) >= MAX_TOOLS_TOTAL:
                         break
@@ -690,7 +778,7 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
                     tools.append(clean)
                     tool_route_map[clean["name"]] = (p, tool.get("action", clean["name"]))
             elif definitions:
-                for tool_def in definitions[:MAX_TOOLS_PER_PROVIDER]:
+                for tool_def in definitions[:per_provider]:
                     if len(tools) >= MAX_TOOLS_TOTAL:
                         break
                     fn_name = tool_def.get("name", "")
@@ -721,6 +809,7 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
     return {
         "tools": tools,
         "tool_route_map": tool_route_map,
+        "connected_providers": sorted(connected_map.keys()),
     }
 
 
@@ -750,11 +839,18 @@ async def node_llm_call(state: GraphState, config: RunnableConfig) -> dict:
         )
     else:
         from langchain_groq import ChatGroq
+        configured_model = (settings.groq_model or "").strip()
+        # Map deprecated/unavailable Llama models to active Groq models even if
+        # an older GROQ_MODEL env var / secret is still present in production.
+        if not configured_model or configured_model in {
+            "llama-3.3-70b-versatile",
+            "llama-3.1-70b-versatile",
+            "llama3-70b-8192",
+        }:
+            configured_model = "openai/gpt-oss-120b"
         llm = ChatGroq(
             api_key=settings.groq_api_key,
-            model=(settings.groq_model or "llama-3.3-70b-versatile")
-            if high_intel
-            else "llama-3.1-8b-instant",
+            model=configured_model if high_intel else "openai/gpt-oss-20b",
             temperature=0.0,
             streaming=True,
         )
@@ -807,6 +903,7 @@ async def node_llm_call(state: GraphState, config: RunnableConfig) -> dict:
             tool_calls_made=state.get("tool_calls_made", 0),
             history_turns=len(messages),
             template_id=template_id,
+            connected_providers=state.get("connected_providers", []),
         )
         messages = [SystemMessage(content=prompt), *messages]
 
@@ -890,7 +987,11 @@ async def node_postcheck(state: GraphState, config: RunnableConfig) -> dict:
     if not draft:
         return {}
 
-    has_evidence = bool(state.get("tool_evidence")) or bool(state.get("rag_chunks"))
+    has_evidence = (
+        bool(state.get("tool_evidence"))
+        or bool(state.get("rag_chunks"))
+        or bool(state.get("attachments"))
+    )
     if not has_evidence:
         return {}
 
@@ -1018,6 +1119,8 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
             # SQL safety check + cache lookup + execute + cache write.
             start = time.perf_counter()
             cached = False
+            latency_ms = 0
+            exc: Exception | None = None
             if is_read_only(provider, action):
                 ckey = await _cache_key(str(org.id), provider, action, args)
                 hit = await _cache_get(redis, ckey)
@@ -1158,6 +1261,7 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
             tool_calls_made=tool_calls_made,
             history_turns=len(new_messages),
             template_id=template_id,
+            connected_providers=state.get("connected_providers", []),
         )
         new_messages[0] = SystemMessage(content=prompt)
 
@@ -1187,10 +1291,12 @@ async def node_finalize(state: GraphState, config: RunnableConfig) -> dict:
                 "complete answer. Please try rephrasing or breaking the "
                 "question into smaller parts."
             )
-    # PII-redact the final answer before it leaves the pipeline. This
-    # is defence-in-depth: the data is encrypted at rest, but logs and
-    # any LLM observability traces shouldn't carry raw PAN / Aadhaar.
-    safe = redact(final_answer)
+    # Strip any stray internal [SOURCE: ...] debug tags if the model emitted one
+    final_answer = re.sub(r"[ \t]*\[\s*SOURCE\s*:[^\]]+\]", "", final_answer, flags=re.IGNORECASE)
+    # PII-redact sensitive government/banking identifiers (PAN, Aadhaar, Card,
+    # Account) before leaving the pipeline, while preserving email addresses so
+    # inbox/CRM/invoice lookups remain readable for the authenticated owner.
+    safe = redact(final_answer, redact_emails=False)
     return {"final_answer": safe.text}
 
 
@@ -1221,13 +1327,25 @@ async def _execute_with_audit(
 ) -> tuple[dict, int, Exception | None]:
     """Run a tool and return (result_dict, latency_ms, exc)."""
     start = time.perf_counter()
+    # Strip explicit `None` values emitted for nullable optional parameters.
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None}
     try:
-        result = await execute_tool(
-            org_id=str(state["org"].id),
-            tool_name=provider,
-            action=action,
-            params=params,
-        )
+        try:
+            result = await execute_tool(
+                org_id=str(state["org"].id),
+                tool_name=provider,
+                action=action,
+                params=clean_params,
+                db=state.get("db"),
+            )
+        except TypeError:
+            # Backwards compatibility for tests mocking 4-arg execute_tool
+            result = await execute_tool(
+                org_id=str(state["org"].id),
+                tool_name=provider,
+                action=action,
+                params=clean_params,
+            )
         latency_ms = int((time.perf_counter() - start) * 1000)
         return result, latency_ms, None
     except Exception as exc:
@@ -1293,11 +1411,114 @@ async def _safe_execute(provider: str, action: str, params: dict, state: GraphSt
         return {"error": str(exc), "result": None}
 
 
+def _clean_html_to_text(raw: Any, max_len: int = 280) -> str:
+    """Strip HTML boilerplate (<head>, <style>, tags) into crisp plain text."""
+    import html as html_lib
+
+    if not raw:
+        return ""
+    text = str(raw)
+    text = re.sub(r"(?is)<(head|style|script)\b[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"(?is)<[^>]+>", " ", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+_NOISY_PAYLOAD_KEYS = {
+    "payload", "raw", "rawheaders", "raw_headers", "attachmentlist",
+    "avatar_url", "gravatar_id", "etag", "node_id", "html_tokens",
+    "_links", "thumbnails", "icon_emoji", "icons",
+}
+
+_TS_KEY_HINT_RE = re.compile(r"(created|updated|timestamp|paid_at|due_date|start_time|end_time|^ts$)", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[a-zA-Z!/][^>]{0,200}>")
+
+
+def _distill_value(val: Any, key_name: str = "", depth: int = 0) -> Any:
+    """Recursively clean nulls, HTML boilerplate, and Unix timestamps for LLM clarity."""
+    from datetime import datetime, timezone
+
+    if val is None or depth > 6:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        # Format plausible Unix epoch seconds (2017–2049) when key is a timestamp/date field
+        if _TS_KEY_HINT_RE.search(key_name) and 1_500_000_000 <= val <= 2_500_000_000:
+            try:
+                return datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            except Exception:
+                return val
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        if _HTML_TAG_RE.search(s):
+            return _clean_html_to_text(s, max_len=450)
+        if len(s) > 1000:
+            return s[:999].rstrip() + "…"
+        return s
+    if isinstance(val, list):
+        cleaned_list = []
+        limit = 25
+        for item in val[:limit]:
+            d_item = _distill_value(item, key_name=key_name, depth=depth + 1)
+            if d_item not in (None, "", [], {}):
+                cleaned_list.append(d_item)
+        if len(val) > limit:
+            cleaned_list.append(f"... ({len(val) - limit} more items)")
+        return cleaned_list or None
+    if isinstance(val, dict):
+        cleaned_dict: dict[str, Any] = {}
+        for k, v in val.items():
+            if str(k).lower() in _NOISY_PAYLOAD_KEYS:
+                continue
+            d_val = _distill_value(v, key_name=str(k), depth=depth + 1)
+            if d_val not in (None, "", [], {}):
+                cleaned_dict[k] = d_val
+        return cleaned_dict or None
+    return val
+
+
+def _compact_tool_payload(tool_name: str, raw: Any) -> Any:
+    """Distill verbose API payloads across all integrations so records are clean & complete."""
+    if isinstance(raw, dict) and isinstance(raw.get("messages"), list) and "GMAIL" in (tool_name or "").upper():
+        compact_msgs = []
+        for m in raw["messages"][:25]:
+            if not isinstance(m, dict):
+                continue
+            body_preview = _clean_html_to_text(
+                m.get("messageText") or m.get("snippet") or "",
+                max_len=240,
+            )
+            compact_msgs.append(
+                {
+                    "subject": m.get("subject") or "(No subject)",
+                    "sender": m.get("sender") or m.get("from") or "",
+                    "timestamp": m.get("messageTimestamp") or m.get("date") or "",
+                    "labels": m.get("labelIds") or [],
+                    "preview": body_preview,
+                    "url": m.get("display_url") or "",
+                }
+            )
+        return {
+            "count": len(compact_msgs),
+            "resultSizeEstimate": raw.get("resultSizeEstimate"),
+            "messages": compact_msgs,
+        }
+    distilled = _distill_value(raw)
+    return distilled if distilled is not None else raw
+
+
 def _format_result(tool_name: str, result_dict: dict) -> str:
     if result_dict.get("error"):
         return f"ERROR from {tool_name}: {result_dict['error']}"
 
-    raw = result_dict.get("result", result_dict)
+    raw = _compact_tool_payload(tool_name, result_dict.get("result", result_dict))
     try:
         formatted = json.dumps(raw, indent=2, ensure_ascii=False, default=str)
     except Exception:
@@ -1324,18 +1545,19 @@ async def _persist_message(
     tool_result: str | None = None,
 ) -> None:
     try:
-        msg = Message(
-            conversation_id=uuid.UUID(conversation_id),
-            role=role,
-            content=content,
-            tokens_used=tokens_used,
-            tool_call=tool_call,
-            tool_name=tool_name,
-            tool_action=tool_action,
-            tool_result=tool_result,
-        )
-        db.add(msg)
-        await db.flush()
+        async with db.begin_nested():
+            msg = Message(
+                conversation_id=uuid.UUID(conversation_id),
+                role=role,
+                content=content,
+                tokens_used=tokens_used,
+                tool_call=tool_call,
+                tool_name=tool_name,
+                tool_action=tool_action,
+                tool_result=tool_result,
+            )
+            db.add(msg)
+            await db.flush()
     except Exception as exc:
         logger.warning("Failed to persist pipeline message: %s", exc)
 
@@ -1518,8 +1740,12 @@ async def run_langgraph_pipeline_stream(
     the next node boundary instead of running to completion.
     """
     queue: asyncio.Queue = asyncio.Queue()
+    emitted_error = False
 
     async def stream_callback(event: StreamEvent) -> None:
+        nonlocal emitted_error
+        if event.type == "error":
+            emitted_error = True
         await queue.put(event)
 
     if memory is False:
@@ -1567,6 +1793,7 @@ async def run_langgraph_pipeline_stream(
         )
     )
 
+    cancelled = False
     try:
         while not task.done() or not queue.empty():
             try:
@@ -1575,6 +1802,7 @@ async def run_langgraph_pipeline_stream(
                 queue.task_done()
             except asyncio.TimeoutError:
                 if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
                     task.cancel()
                     break
                 continue
@@ -1588,6 +1816,16 @@ async def run_langgraph_pipeline_stream(
 
     if task.done() and not task.cancelled() and task.exception():
         raise task.exception()
+
+    if not cancelled and not task.cancelled() and not emitted_error and task.done():
+        final_state = task.result()
+        answer = final_state.get("final_answer") or "I was unable to generate a response."
+        yield StreamEvent(
+            type="done",
+            content=answer,
+            conversation_id=conversation_id,
+            tool_calls_made=final_state.get("tool_calls_made", 0),
+        )
 
 
 def _db_messages_to_langchain(history: list[Message]) -> list[BaseMessage]:

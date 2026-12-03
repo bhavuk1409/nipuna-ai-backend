@@ -76,20 +76,16 @@ _MULTI_CONJUNCTIONS: tuple[str, ...] = (
     ", then ",
 )
 
-# Provider entity hints — used to detect single-tool queries. We use
-# these as a "strong signal that at least one tool is relevant" — the
-# graph decides *which* tool through the LLM, but the router can
-# confidently say "this isn't chit-chat."
+# Provider & domain entity hints — cover all 30 supported integrations so
+# single-tool and multi-tool routing work across the entire stack.
 _PROVIDER_HINTS: tuple[str, ...] = (
+    # Native Indian ERP / Compliance
     "tally",
     "gst",
     "gstn",
-    "invoice",
-    "invoices",
+    "gstin",
     "ledger",
     "voucher",
-    "customer",
-    "customers",
     "outstanding",
     "receivable",
     "payable",
@@ -104,20 +100,115 @@ _PROVIDER_HINTS: tuple[str, ...] = (
     "pnl",
     "p&l",
     "tax",
+    "invoice",
+    "invoices",
+    # Communication & Collaboration
+    "slack",
+    "channel",
+    "channels",
     "gmail",
     "email",
     "emails",
     "inbox",
-    "stripe",
+    "microsoft teams",
+    "teams",
+    "discord",
+    "guild",
+    "whatsapp",
+    "message",
+    "messages",
+    # Project & Developer Tools
+    "github",
+    "repo",
+    "repository",
+    "pull request",
+    "jira",
+    "sprint",
+    "asana",
+    "trello",
+    "board",
+    "boards",
+    "card",
+    "cards",
+    "linear",
+    "issue",
+    "issues",
+    "ticket",
+    "tickets",
+    "task",
+    "tasks",
+    # Knowledge & Productivity
+    "notion",
+    "page",
+    "pages",
+    "database",
+    "calendar",
+    "google calendar",
+    "event",
+    "events",
+    "schedule",
+    "calendly",
+    "airtable",
+    # CRM & Marketing
+    "salesforce",
     "hubspot",
-    "slack",
+    "crm",
+    "deal",
+    "deals",
+    "lead",
+    "leads",
+    "customer",
+    "customers",
+    "contact",
+    "contacts",
+    "zendesk",
+    "intercom",
+    "instagram",
+    "twitter",
+    "tweet",
+    "tweets",
+    # Storage
+    "google drive",
+    "drive",
+    "dropbox",
+    "folder",
+    "folders",
+    "file",
+    "files",
+    "spreadsheet",
     "sheet",
     "sheets",
-    "spreadsheet",
+    # Finance & Payments & E-commerce & Meetings
+    "stripe",
+    "subscription",
+    "subscriptions",
+    "quickbooks",
+    "xero",
+    "razorpay",
+    "payment",
+    "payments",
+    "payout",
+    "refund",
+    "refunds",
+    "settlement",
+    "shopify",
+    "order",
+    "orders",
+    "product",
+    "products",
+    "inventory",
+    "zoom",
+    "meeting",
+    "meetings",
+    "transcript",
+    # Platform concepts
     "workflow",
     "alert",
     "alerts",
     "agent",
+    "integration",
+    "integrations",
+    "connected",
 )
 
 
@@ -131,7 +222,11 @@ def _has_multi_conjunction(query: str) -> bool:
 
 def _provider_hint_count(query: str) -> int:
     q_lower = query.lower()
-    return sum(1 for hint in _PROVIDER_HINTS if hint in q_lower)
+    return sum(
+        1
+        for hint in _PROVIDER_HINTS
+        if re.search(rf"\b{re.escape(hint)}\b", q_lower)
+    )
 
 
 def classify(query: str) -> Classification:
@@ -145,23 +240,33 @@ def classify(query: str) -> Classification:
         return Classification("clarify_first", "empty query")
 
     q = query.strip()
+    has_conj = _has_multi_conjunction(q)
+    hint_count = _provider_hint_count(q)
 
-    for pat in _DIRECT_PATTERNS:
+    # Pure greetings / definition questions go direct unless the user is asking
+    # us to perform a tool/data check (e.g. "hey am i connected to gmail",
+    # "Can you help check my Stripe invoices?").
+    for idx, pat in enumerate(_DIRECT_PATTERNS):
         if pat.search(q):
+            # idx 0 = greeting ("hi", "hey", ...), idx 3 = "explain ...", idx 5 = "can you help..."
+            if idx in (0, 3, 5) and hint_count > 0:
+                break
+            if idx == 0 and len(q.split()) > 4:
+                continue
             return Classification("direct_answer", f"matched direct pattern: {pat.pattern!r}")
 
     for pat in _RAG_PATTERNS:
         if pat.search(q):
             return Classification("rag_only", f"matched rag pattern: {pat.pattern!r}")
 
-    for pat in _CLARIFY_PATTERNS:
-        if pat.search(q):
-            return Classification("clarify_first", f"matched clarify pattern: {pat.pattern!r}")
+    # Never short-circuit to clarify_first when the user already named a provider
+    # or business entity (e.g. "What is my Stripe balance?").
+    if hint_count == 0:
+        for pat in _CLARIFY_PATTERNS:
+            if pat.search(q):
+                return Classification("clarify_first", f"matched clarify pattern: {pat.pattern!r}")
 
     # If we have a conjunction AND a provider hint, it's multi-tool.
-    has_conj = _has_multi_conjunction(q)
-    hint_count = _provider_hint_count(q)
-
     if has_conj and hint_count >= 1:
         return Classification("multi_tool", f"conjunction + {hint_count} provider hint(s)")
 

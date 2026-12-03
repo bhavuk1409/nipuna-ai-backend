@@ -25,7 +25,7 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -122,24 +122,27 @@ async def record_tool_call(
         # native ON CONFLICT for the same shape, so we fall back to
         # a SELECT first.
         bind = db.get_bind()
-        if bind.dialect.name == "postgresql":
-            stmt = pg_insert(ToolCallAudit).values(values)
-            stmt = stmt.on_conflict_do_nothing(
-                index_elements=["message_id", "tool_name", "tool_action", "params_hash"],
-            )
-            await db.execute(stmt)
-        else:
-            existing = await db.execute(
-                select(ToolCallAudit).where(
-                    ToolCallAudit.message_id == values["message_id"],
-                    ToolCallAudit.tool_name == tool_name,
-                    ToolCallAudit.tool_action == action,
-                    ToolCallAudit.params_hash == params_hash,
-                ).limit(1)
-            )
-            if existing.scalar_one_or_none() is None:
-                db.add(ToolCallAudit(**values))
-                await db.flush()
+        async with db.begin_nested():
+            if bind.dialect.name == "postgresql":
+                stmt = pg_insert(ToolCallAudit).values(values)
+                if values["message_id"] is not None:
+                    stmt = stmt.on_conflict_do_nothing(
+                        index_elements=["message_id", "tool_name", "tool_action", "params_hash"],
+                        index_where=text("message_id IS NOT NULL"),
+                    )
+                await db.execute(stmt)
+            else:
+                existing = await db.execute(
+                    select(ToolCallAudit).where(
+                        ToolCallAudit.message_id == values["message_id"],
+                        ToolCallAudit.tool_name == tool_name,
+                        ToolCallAudit.tool_action == action,
+                        ToolCallAudit.params_hash == params_hash,
+                    ).limit(1)
+                )
+                if existing.scalar_one_or_none() is None:
+                    db.add(ToolCallAudit(**values))
+                    await db.flush()
     except Exception as exc:
         logger.warning("Failed to record tool audit: %s", exc)
 

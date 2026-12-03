@@ -58,11 +58,11 @@ async def create_onboarding(
     if not clerk_user_id:
         raise HTTPException(status_code=401, detail="Invalid token claims")
 
-    # Enforce limit of 1 workspace
+    # Enforce limit of 3 workspaces
     settings = get_settings()
     if settings.clerk_secret_key:
         import httpx
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(
                 f"https://api.clerk.com/v1/users/{clerk_user_id}/organization_memberships",
                 headers={"Authorization": f"Bearer {settings.clerk_secret_key}"},
@@ -82,7 +82,8 @@ async def create_onboarding(
     user = user_result.scalar_one_or_none()
 
     if user is None:
-        if body.email:
+        effective_email = body.email or claims.get("email") or ""
+        if effective_email:
             # Multi-org model: pending invites are rows in
             # `organization_members` with `user_id IS NULL` and
             # `status = "pending"`. We don't create a placeholder
@@ -91,7 +92,7 @@ async def create_onboarding(
             # invite for this email and bind to it.
             pending_result = await db.execute(
                 select(OrganizationMember).where(
-                    OrganizationMember.email == body.email.lower(),
+                    OrganizationMember.email == effective_email.lower(),
                     OrganizationMember.status == "pending",
                     OrganizationMember.user_id.is_(None),
                 ).order_by(OrganizationMember.created_at.asc())
@@ -101,9 +102,9 @@ async def create_onboarding(
                 # Bind the new user to the existing pending membership.
                 user = User(
                     clerk_user_id=clerk_user_id,
-                    email=body.email,
-                    first_name=body.first_name or "",
-                    last_name=body.last_name or "",
+                    email=effective_email,
+                    first_name=body.first_name or claims.get("first_name") or "",
+                    last_name=body.last_name or claims.get("last_name") or "",
                 )
                 db.add(user)
                 await db.flush()  # populate user.id before binding membership
@@ -112,17 +113,17 @@ async def create_onboarding(
                 user.active_org_id = pending_membership.org_id
                 logger.info(
                     "Linked onboarding user %s to pending membership in org %s",
-                    body.email, pending_membership.org_id,
+                    effective_email, pending_membership.org_id,
                 )
-            else:
-                user = User(
-                    clerk_user_id=clerk_user_id,
-                    email=body.email or "",
-                    first_name=body.first_name or "",
-                    last_name=body.last_name or "",
-                )
-                db.add(user)
-                await db.flush()  # gets user.id without committing
+        if user is None:
+            user = User(
+                clerk_user_id=clerk_user_id,
+                email=effective_email,
+                first_name=body.first_name or claims.get("first_name") or "",
+                last_name=body.last_name or claims.get("last_name") or "",
+            )
+            db.add(user)
+            await db.flush()  # gets user.id without committing
 
     # ── 2. Find or create the org ───────────────────────────────────────────
     org: Organization | None = None
@@ -166,7 +167,7 @@ async def create_onboarding(
                                 "Content-Type": "application/json",
                             },
                         )
-                        if resp.status_code == 200:
+                        if resp.status_code in (200, 201):
                             clerk_org_data = resp.json()
                             new_org_id = clerk_org_data.get("id")
                             if new_org_id:
@@ -190,12 +191,39 @@ async def create_onboarding(
             plan="free",
             seats_max=5,
             ai_credits=100,
+            industry=body.industry or None,
+            team_size=body.team_size or None,
         )
         db.add(org)
         await db.flush()  # gets org.id without committing
 
-    # Always update the org name from the form
+    # If the user previously skipped onboarding (`manual_...`), upgrade to a real Clerk org if available
+    if org.clerk_org_id.startswith("manual_") and settings.clerk_secret_key:
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    "https://api.clerk.com/v1/organizations",
+                    json={"name": body.company_name, "created_by": clerk_user_id},
+                    headers={
+                        "Authorization": f"Bearer {settings.clerk_secret_key}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                if resp.status_code in (200, 201):
+                    new_org_id = resp.json().get("id")
+                    if new_org_id:
+                        org.clerk_org_id = new_org_id
+                        logger.info("Upgraded placeholder org %s to Clerk org %s", org.id, new_org_id)
+        except Exception as exc:
+            logger.warning("Failed to upgrade placeholder org in Clerk: %s", exc)
+
+    # Always update the org metadata from the form
     org.name = body.company_name
+    if body.industry:
+        org.industry = body.industry
+    if body.team_size:
+        org.team_size = body.team_size
 
     # ── 3. Link user → org via OrganizationMember ───────────────────────
     # Multi-org model: membership is the source of truth. We need
@@ -264,146 +292,16 @@ async def create_onboarding(
     email_to_use = body.email or user.email
     if email_to_use:
         import asyncio
-        from app.services.notifications.email import send_email
-        settings = get_settings()
+        from app.services.notifications.email import dispatch_welcome_email
 
         first_name_to_use = body.first_name or user.first_name or "there"
         company_name_to_use = body.company_name or org.name or "your company"
 
-        email_html = f"""<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Welcome to Nipuna AI</title>
-</head>
-<body style="margin: 0; padding: 0; background-color: #f7f9fa; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased;">
-    <table border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color: #f7f9fa; padding: 40px 0;">
-        <tr>
-            <td align="center">
-                <table border="0" cellpadding="0" cellspacing="0" width="600" style="background-color: #ffffff; border: 1px solid #e1e4e6; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.03);">
-                    <!-- Header -->
-                    <tr>
-                        <td style="padding: 40px 40px 20px 40px; border-bottom: 1px solid #f0f2f5;">
-                            <table border="0" cellpadding="0" cellspacing="0" width="100%">
-                                <tr>
-                                    <td valign="middle" style="width: 40px;">
-                                        <img src="https://nipunaai.in/logo.png" alt="Nipuna AI" width="36" height="36" style="display: block; border: 0; object-fit: contain;">
-                                    </td>
-                                    <td valign="middle" style="padding-left: 12px; font-size: 20px; font-weight: 700; color: #101012; letter-spacing: -0.02em;">
-                                        Nipuna AI
-                                    </td>
-                                </tr>
-                            </table>
-                        </td>
-                    </tr>
-                    
-                    <!-- Content -->
-                    <tr>
-                        <td style="padding: 40px 40px 30px 40px;">
-                            <h1 style="margin: 0 0 16px 0; font-size: 24px; font-weight: 700; color: #101012; letter-spacing: -0.02em; line-height: 1.25;">
-                                We're excited to serve you, {first_name_to_use}!
-                            </h1>
-                            <p style="margin: 0 0 24px 0; font-size: 15px; line-height: 1.6; color: #444748;">
-                                Thank you for setting up <strong>{company_name_to_use}</strong> on Nipuna AI. We're building the future of business operations, and we're thrilled to partner with you to automate, optimize, and supercharge your workflows.
-                            </p>
-                            
-                            <!-- Accent Divider -->
-                            <div style="height: 1px; background-color: #f0f2f5; margin-bottom: 30px;"></div>
-                            
-                            <h2 style="margin: 0 0 20px 0; font-size: 16px; font-weight: 600; color: #101012; letter-spacing: -0.01em;">
-                                Key Platform Features to Explore:
-                            </h2>
-                            
-                            <!-- Features List -->
-                            <table border="0" cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 32px;">
-                                <!-- Feature 1 -->
-                                <tr>
-                                    <td valign="top" style="padding-bottom: 20px; width: 24px;">
-                                        <div style="font-size: 16px; line-height: 1.5; color: #101012;">✦</div>
-                                    </td>
-                                    <td valign="top" style="padding-bottom: 20px; padding-left: 8px;">
-                                        <strong style="font-size: 14px; color: #101012; display: block; margin-bottom: 3px;">Unified AI Command Center</strong>
-                                        <span style="font-size: 14px; line-height: 1.5; color: #555b5a; display: block;">
-                                            Your primary operations desk customized for {company_name_to_use} to launch tasks and oversee AI agent processes.
-                                        </span>
-                                    </td>
-                                </tr>
-                                <!-- Feature 2 -->
-                                <tr>
-                                    <td valign="top" style="padding-bottom: 20px; width: 24px;">
-                                        <div style="font-size: 16px; line-height: 1.5; color: #101012;">✦</div>
-                                    </td>
-                                    <td valign="top" style="padding-bottom: 20px; padding-left: 8px;">
-                                        <strong style="font-size: 14px; color: #101012; display: block; margin-bottom: 3px;">Zero Hallucination Financial Copilot</strong>
-                                        <span style="font-size: 14px; line-height: 1.5; color: #555b5a; display: block;">
-                                            Deterministic, real-time financial analysis, cash flow forecasting, and risk auditing connected directly to Tally or Zoho Books.
-                                        </span>
-                                    </td>
-                                </tr>
-                                <!-- Feature 3 -->
-                                <tr>
-                                    <td valign="top" style="padding-bottom: 20px; width: 24px;">
-                                        <div style="font-size: 16px; line-height: 1.5; color: #101012;">✦</div>
-                                    </td>
-                                    <td valign="top" style="padding-bottom: 20px; padding-left: 8px;">
-                                        <strong style="font-size: 14px; color: #101012; display: block; margin-bottom: 3px;">Specialized AI Employees</strong>
-                                        <span style="font-size: 14px; line-height: 1.5; color: #555b5a; display: block;">
-                                            Hire autonomous digital representatives for specialized functions like sales engagement, support dispatching, and financial specialist roles.
-                                        </span>
-                                    </td>
-                                </tr>
-                                <!-- Feature 4 -->
-                                <tr>
-                                    <td valign="top" style="padding-bottom: 20px; width: 24px;">
-                                        <div style="font-size: 16px; line-height: 1.5; color: #101012;">✦</div>
-                                    </td>
-                                    <td valign="top" style="padding-bottom: 20px; padding-left: 8px;">
-                                        <strong style="font-size: 14px; color: #101012; display: block; margin-bottom: 3px;">Full Integration Ecosystem</strong>
-                                        <span style="font-size: 14px; line-height: 1.5; color: #555b5a; display: block;">
-                                            Seamless hooks for Gmail, WhatsApp, Calendars, cloud services, and crypto/fiat wallets to maximize workflow automation.
-                                        </span>
-                                    </td>
-                                </tr>
-                            </table>
-                            
-                            <!-- Call to action -->
-                            <table border="0" cellpadding="0" cellspacing="0" width="100%" style="margin-top: 10px;">
-                                <tr>
-                                    <td align="center">
-                                        <a href="{settings.frontend_url}/dashboard" style="display: inline-block; padding: 14px 32px; background-color: #101012; color: #ffffff; text-decoration: none; border-radius: 6px; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; box-shadow: 0 4px 10px rgba(16, 16, 18, 0.15); transition: background-color 0.2s ease;">
-                                            Launch Command Center
-                                        </a>
-                                    </td>
-                                </tr>
-                            </table>
-                        </td>
-                    </tr>
-                    
-                    <!-- Footer -->
-                    <tr>
-                        <td style="padding: 30px 40px 40px 40px; background-color: #fafbfc; border-top: 1px solid #f0f2f5; text-align: center;">
-                            <p style="margin: 0 0 8px 0; font-size: 12px; color: #8a8f8d;">
-                                &copy; 2026 Nipuna AI. All rights reserved.
-                            </p>
-                            <p style="margin: 0; font-size: 12px; color: #8a8f8d;">
-                                <a href="https://docs.nipunaai.in" style="color: #444748; text-decoration: underline;">Read Documentation</a> &nbsp;&bull;&nbsp; 
-                                <a href="https://nipunaai.in/privacy" style="color: #444748; text-decoration: underline;">Privacy Policy</a>
-                            </p>
-                        </td>
-                    </tr>
-                </table>
-            </td>
-        </tr>
-    </table>
-</body>
-</html>"""
         asyncio.create_task(
-            send_email(
-                to=email_to_use,
-                subject=f"Welcome to Nipuna AI, {first_name_to_use}!",
-                html=email_html,
-                from_email="Nipuna AI <onboarding@nipunaai.in>",
+            dispatch_welcome_email(
+                email_to_use,
+                first_name=first_name_to_use,
+                company_name=company_name_to_use,
             )
         )
 
@@ -440,16 +338,21 @@ async def skip_onboarding(
     if not clerk_user_id:
         raise HTTPException(status_code=401, detail="Invalid token claims")
 
-    # ── Find or create the user row ────────────────────────────────────────
+    # ── Find or JIT-create the user row ────────────────────────────────────
     user_result = await db.execute(
         select(User).where(User.clerk_user_id == clerk_user_id)
     )
     user = user_result.scalar_one_or_none()
     if user is None:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found. Please complete sign-up first.",
+        user = User(
+            clerk_user_id=clerk_user_id,
+            email=claims.get("email") or "",
+            first_name=claims.get("first_name") or claims.get("given_name") or "",
+            last_name=claims.get("last_name") or claims.get("family_name") or "",
         )
+        db.add(user)
+        await db.flush()
+        logger.info("skip_onboarding: JIT-created user %s", clerk_user_id)
 
     # ── Find or create the placeholder org ────────────────────────────────
     placeholder_clerk_org_id = f"manual_{clerk_user_id}"

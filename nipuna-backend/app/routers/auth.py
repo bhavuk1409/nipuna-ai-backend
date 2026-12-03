@@ -49,6 +49,7 @@ async def get_current_user_profile(
     reads; the list of `memberships` is what the dropdown shows.
     """
     active_org_name: str | None = None
+    active_org: Organization | None = None
     if user.active_org_id is not None:
         active_org_res = await db.execute(
             select(Organization).where(Organization.id == user.active_org_id)
@@ -321,8 +322,14 @@ async def register_workspace(
         membership.status = "active"
         db.add(membership)
 
-    # Switch the user's active org to the new one.
+    # Switch the user's active org to the new one and backfill profile details if missing.
     user.active_org_id = org.id
+    if body.email and (not user.email or user.email != body.email):
+        user.email = body.email
+    if body.first_name and not user.first_name:
+        user.first_name = body.first_name
+    if body.last_name and not user.last_name:
+        user.last_name = body.last_name
     db.add(user)
 
     await db.commit()
@@ -404,6 +411,20 @@ async def register_workspace(
     except Exception as cleanup_err:
         # Cleanup is best-effort — never block the main flow
         logger.warning("register_workspace: placeholder cleanup failed: %s", cleanup_err)
+
+    if body.send_welcome:
+        email_to_use = body.email or user.email
+        if email_to_use and not email_to_use.endswith("@clerk.local"):
+            import asyncio
+            from app.services.notifications.email import dispatch_welcome_email
+
+            asyncio.create_task(
+                dispatch_welcome_email(
+                    email_to_use,
+                    first_name=body.first_name or user.first_name or "there",
+                    company_name=org.name or body.name or "your company",
+                )
+            )
 
     return {
         "org_id": str(org.id),

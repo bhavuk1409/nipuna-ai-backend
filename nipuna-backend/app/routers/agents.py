@@ -105,6 +105,67 @@ async def create_agent(
     return AgentResponse.model_validate(agent)
 
 
+# ──────────────────────────────────────────────────────────────────
+# Template endpoints (PR4) — registered BEFORE /{agent_id} so
+# "/agents/templates" does not match the UUID path parameter.
+# ──────────────────────────────────────────────────────────────────
+
+
+@router.get("/templates", response_model=AgentTemplateListResponse)
+async def get_agent_templates(
+    _user: User = Depends(get_current_user),
+) -> AgentTemplateListResponse:
+    """Public-ish: any active member of an org can see the template
+    catalog. The FE uses this to render the empty-state cards and
+    the "create from template" picker.
+    """
+    return AgentTemplateListResponse(
+        templates=[_template_to_out(t) for t in list_templates()],
+    )
+
+
+@router.post("/from-template", response_model=AgentResponse, status_code=201)
+async def create_agent_from_template(
+    body: FromTemplateRequest,
+    org: Organization = Depends(get_current_org),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgentResponse:
+    """Create a new ``Agent`` row for the active user from one of the
+    registered templates. The template owns the voice / objective /
+    icon / color; the org row records the ``template_id`` so the
+    pipeline can recover the template on a later request.
+    """
+    if not is_valid_template_id(body.template_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown template_id. Valid: {sorted(AGENT_TEMPLATES.keys())}",
+        )
+    template = AGENT_TEMPLATES[body.template_id]
+    agent = Agent(
+        org_id=org.id,
+        name=(body.name or template.name).strip()[:120] or template.name,
+        domain=template.domain,
+        objective=template.objective,
+        status="active",
+        created_by=user.id,
+        template_id=template.id,
+        icon=template.icon,
+        color=template.color,
+    )
+    db.add(agent)
+    await db.flush()
+    await log_action(
+        db,
+        org_id=org.id,
+        user_id=user.id,
+        action="agent_from_template",
+        metadata={"agent_id": str(agent.id), "template_id": template.id},
+    )
+    await db.commit()
+    return AgentResponse.model_validate(agent)
+
+
 @router.get("/{agent_id}", response_model=AgentResponse)
 async def get_agent(
     agent_id: UUID,
@@ -174,63 +235,3 @@ async def delete_agent(
                      metadata={"agent_id": str(agent_id), "name": agent.name})
     await db.commit()
     return {"status": "deleted"}
-
-
-# ──────────────────────────────────────────────────────────────────
-# Template endpoints (PR4)
-# ──────────────────────────────────────────────────────────────────
-
-
-@router.get("/templates", response_model=AgentTemplateListResponse)
-async def get_agent_templates(
-    _user: User = Depends(get_current_user),
-) -> AgentTemplateListResponse:
-    """Public-ish: any active member of an org can see the template
-    catalog. The FE uses this to render the empty-state cards and
-    the "create from template" picker.
-    """
-    return AgentTemplateListResponse(
-        templates=[_template_to_out(t) for t in list_templates()],
-    )
-
-
-@router.post("/from-template", response_model=AgentResponse, status_code=201)
-async def create_agent_from_template(
-    body: FromTemplateRequest,
-    org: Organization = Depends(get_current_org),
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> AgentResponse:
-    """Create a new ``Agent`` row for the active user from one of the
-    registered templates. The template owns the voice / objective /
-    icon / color; the org row records the ``template_id`` so the
-    pipeline can recover the template on a later request.
-    """
-    if not is_valid_template_id(body.template_id):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown template_id. Valid: {sorted(AGENT_TEMPLATES.keys())}",
-        )
-    template = AGENT_TEMPLATES[body.template_id]
-    agent = Agent(
-        org_id=org.id,
-        name=(body.name or template.name).strip()[:120] or template.name,
-        domain=template.domain,
-        objective=template.objective,
-        status="active",
-        created_by=user.id,
-        template_id=template.id,
-        icon=template.icon,
-        color=template.color,
-    )
-    db.add(agent)
-    await db.flush()
-    await log_action(
-        db,
-        org_id=org.id,
-        user_id=user.id,
-        action="agent_from_template",
-        metadata={"agent_id": str(agent.id), "template_id": template.id},
-    )
-    await db.commit()
-    return AgentResponse.model_validate(agent)

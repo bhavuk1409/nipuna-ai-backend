@@ -40,3 +40,6 @@ class AvailableIntegrationResponse(BaseModel):
     description: str | None = None
     category: str | None = None
     tags: list[str] = Field(default_factory=list)
+    auth_mode: str = "OAUTH"
+    credential_fields: list[dict] = Field(default_factory=list)
+    credential_help: str | None = None

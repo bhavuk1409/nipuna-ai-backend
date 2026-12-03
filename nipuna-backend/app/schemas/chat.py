@@ -19,6 +19,18 @@ class ChatResponse(BaseModel):
     tool_calls_made: int = Field(default=0, description="Number of tool invocations in this turn")
 
 
+class AttachmentExtractResponse(BaseModel):
+    """Structured result returned by POST /chat/attachments/extract."""
+    filename: str
+    file_type: str
+    size_bytes: int
+    summary: str
+    content: str
+    formatted_content: str
+    char_count: int
+    truncated: bool
+
+
 class StreamChunk(BaseModel):
     """Payload for a single SSE event."""
     type: str  # "thinking" | "tool_start" | "tool_end" | "token" | "done" | "error"

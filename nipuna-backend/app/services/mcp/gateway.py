@@ -1,4 +1,4 @@
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -209,22 +209,67 @@ AVAILABLE_PROVIDERS: dict[str, ProviderMeta] = {
 
 
 
+async def _load_integration_record(db: AsyncSession | None, org_id: str, provider: str):
+    if db is None:
+        return None
+    try:
+        from sqlalchemy import select
+        from app.models.integration import Integration
+
+        resolved_org_id = UUID(org_id) if isinstance(org_id, str) else org_id
+        res = await db.execute(
+            select(Integration).where(
+                Integration.org_id == resolved_org_id,
+                Integration.provider == provider.upper(),
+                Integration.status == "connected",
+            )
+        )
+        return res.scalar_one_or_none()
+    except Exception:
+        return None
+
+
+def _decrypt_creds(record: Any) -> dict:
+    if not record or not getattr(record, "credentials_enc", None):
+        return {}
+    try:
+        import json
+        from app.utils.encryption import decrypt
+
+        return json.loads(decrypt(record.credentials_enc)) or {}
+    except Exception:
+        return {}
+
+
 async def execute_tool(
     org_id: str,
     tool_name: str,
     action: str,
     params: dict,
+    db: AsyncSession | None = None,
 ) -> dict:
-    if tool_name.upper() in COMPOSIO_TOOLS:
-        return await composio_gateway.execute_action(org_id, tool_name, action, params)
+    p_upper = (tool_name or "").upper()
+    record = await _load_integration_record(db, org_id, p_upper)
+    creds = _decrypt_creds(record)
+
+    if p_upper == "RAZORPAY" and creds.get("key_id") and creds.get("key_secret"):
+        from app.services.mcp.native.direct_providers import execute_razorpay_action
+        return await execute_razorpay_action(action, params, creds)
+
+    if p_upper == "SHOPIFY" and creds.get("subdomain") and creds.get("access_token"):
+        from app.services.mcp.native.direct_providers import execute_shopify_action
+        return await execute_shopify_action(action, params, creds)
+
+    if p_upper in COMPOSIO_TOOLS:
+        return await composio_gateway.execute_action(org_id, p_upper, action, params)
 
     from app.services.mcp.native.tally_server import execute_tally_action
     from app.services.mcp.native.gstn_server import execute_gstn_action
 
-    if tool_name.upper() == "TALLY":
+    if p_upper == "TALLY":
         return await execute_tally_action(action, params, org_id)
-    if tool_name.upper() == "GSTN":
-        return await execute_gstn_action(action, params)
+    if p_upper == "GSTN":
+        return await execute_gstn_action(action, params, api_key_override=creds.get("api_key"))
 
     return {"error": f"Unknown tool: {tool_name}"}
 
@@ -246,8 +291,13 @@ async def check_tool_connectivity(tool_name: str, org_id: str | None = None) -> 
     return False
 
 
-async def get_available_tools_for_org(org_id: str | UUID, db: AsyncSession) -> dict[str, list[dict]]:
-    """Get all connected tools and their available actions/definitions for an org."""
+async def get_available_tools_for_org(
+    org_id: str | UUID,
+    db: AsyncSession,
+    query: str = "",
+) -> dict[str, list[dict]]:
+    """Get all connected tools and their prioritized actions/definitions for an org."""
+    import asyncio
     from sqlalchemy import select
     from app.models.integration import Integration
     from uuid import UUID as PyUUID
@@ -262,18 +312,32 @@ async def get_available_tools_for_org(org_id: str | UUID, db: AsyncSession) -> d
     )
     connected = result.scalars().all()
 
-    
     tools: dict[str, list[dict]] = {}
     from app.services.ai.tool_definitions import PROVIDER_TOOLS_MAPPING
 
+    composio_providers: list[str] = []
     for integration in connected:
         provider = integration.provider.upper()
         if provider in COMPOSIO_TOOLS:
-            actions = await composio_gateway.get_available_actions(provider)
-            if actions:
-                tools[provider] = actions
+            composio_providers.append(provider)
         elif provider in ("TALLY", "GSTN"):
-            # Native provider definitions
             tools[provider] = PROVIDER_TOOLS_MAPPING.get(provider, [])
+
+    if composio_providers:
+        try:
+            results = await asyncio.gather(
+                *(composio_gateway.get_available_actions(p, query=query) for p in composio_providers),
+                return_exceptions=True,
+            )
+        except TypeError:
+            # Fallback for unit tests that mock `get_available_actions(provider)` with 1 arg
+            results = await asyncio.gather(
+                *(composio_gateway.get_available_actions(p) for p in composio_providers),
+                return_exceptions=True,
+            )
+
+        for p, actions in zip(composio_providers, results):
+            if isinstance(actions, list) and actions:
+                tools[p] = actions
 
     return tools

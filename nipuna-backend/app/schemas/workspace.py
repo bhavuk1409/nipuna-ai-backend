@@ -92,6 +92,10 @@ class RegisterWorkspaceRequest(BaseModel):
     # workspace-switcher creations.
     industry: str | None = None
     team_size: str | None = None
+    email: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    send_welcome: bool = False
 
 
 __all__ = [

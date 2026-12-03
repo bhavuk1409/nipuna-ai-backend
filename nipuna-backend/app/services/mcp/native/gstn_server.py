@@ -10,13 +10,15 @@ GSTN_BASE_URL = "https://apisetu.gov.in/gstn/v1"
 GSTN_TIMEOUT = 30.0
 
 
-def _get_api_key() -> str:
+def _get_api_key(override_key: str | None = None) -> str:
+    if override_key and override_key.strip():
+        return override_key.strip()
     settings = get_settings()
     key = getattr(settings, "gstn_api_key", None) or ""
     return key
 
 
-async def execute_gstn_action(action: str, params: dict) -> dict:
+async def execute_gstn_action(action: str, params: dict, api_key_override: str | None = None) -> dict:
     """Route to the appropriate GSTN action handler."""
     actions = {
         "get_gst_returns": _get_gst_returns,
@@ -31,9 +33,9 @@ async def execute_gstn_action(action: str, params: dict) -> dict:
             "result": None,
             "error": f"Unknown action: {action}. Available actions: {', '.join(actions.keys())}",
         }
-    api_key = _get_api_key()
+    api_key = _get_api_key(api_key_override)
     if not api_key:
-        return {"tool_name": "gstn", "result": None, "error": "GSTN API key is not configured. Set GSTN_API_KEY in environment."}
+        return {"tool_name": "gstn", "result": None, "error": "GSTN API key is not configured. Add your API Setu key in Integrations or set GSTN_API_KEY in environment."}
 
     try:
         return await handler(params, api_key)

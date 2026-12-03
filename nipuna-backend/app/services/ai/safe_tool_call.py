@@ -26,13 +26,24 @@ SQL_TOOLS: dict[str, set[str]] = {
 # Tools whose results are safe to cache (read-only). Writes must never
 # be cached or the same write will be replayed on retry.
 READ_ONLY_TOOLS: dict[str, set[str]] = {
-    "TALLY": {"query-database", "list-companies", "list-ledgers", "get-outstanding"},
-    "GSTN": {"query", "list-returns"},
-    "GMAIL": {"search_emails", "get_message"},
-    "STRIPE": {"list_invoices", "list_customers", "list_payments"},
-    "HUBSPOT": {"list_contacts", "list_deals"},
-    "SLACK": {"list_channels", "list_messages"},
+    "TALLY": {
+        "query-database", "list-companies", "list-ledgers", "get-outstanding",
+        "list-master", "chart-of-accounts", "trial-balance", "profit-loss",
+        "balance-sheet", "stock-summary", "ledger-balance", "stock-item-balance",
+        "bills-outstanding", "ledger-account", "stock-item-account",
+    },
+    "GSTN": {"query", "list-returns", "get_gst_returns", "verify_gstin", "get_taxpayer_details"},
+    "GMAIL": {"search_emails", "get_message", "GMAIL_FETCH_EMAILS", "GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID", "GMAIL_LIST_THREADS", "GMAIL_GET_PROFILE"},
+    "STRIPE": {"list_invoices", "list_customers", "list_payments", "STRIPE_LIST_INVOICES", "STRIPE_LIST_CUSTOMERS", "STRIPE_LIST_CHARGES", "STRIPE_LIST_CUSTOMER_SUBSCRIPTIONS", "STRIPE_GET_BALANCE_HISTORY"},
+    "HUBSPOT": {"list_contacts", "list_deals", "HUBSPOT_LIST_DEALS", "HUBSPOT_LIST_CONTACTS", "HUBSPOT_LIST_COMPANIES"},
+    "SLACK": {"list_channels", "list_messages", "SLACK_LIST_CONVERSATIONS", "SLACK_FETCH_CONVERSATION_HISTORY", "SLACK_SEARCH_MESSAGES", "SLACK_LIST_USERS"},
     "GOOGLE_SHEETS": {"read", "list_tabs"},
+    "RAZORPAY": {"RAZORPAY_FETCH_ALL_PAYMENTS", "RAZORPAY_FETCH_ALL_INVOICES", "RAZORPAY_FETCH_ORDERS", "RAZORPAY_FETCH_REFUNDS", "RAZORPAY_LIST_DISPUTES"},
+    "SHOPIFY": {"SHOPIFY_GET_ORDER_LIST", "SHOPIFY_GET_ORDERS_WITH_FILTERS", "SHOPIFY_COUNT_ORDER", "SHOPIFY_COUNT_PRODUCTS", "SHOPIFY_GET_CUSTOMERS_SEARCH"},
+    "QUICKBOOKS": {"QUICKBOOKS_GET_PROFIT_AND_LOSS_REPORT", "QUICKBOOKS_GET_BALANCE_SHEET_REPORT", "QUICKBOOKS_GET_AGED_RECEIVABLES_REPORT", "QUICKBOOKS_LIST_INVOICES"},
+    "NOTION": {"NOTION_SEARCH_NOTION_PAGE", "NOTION_FETCH_DATABASE", "NOTION_QUERY_DATABASE"},
+    "GOOGLE_CALENDAR": {"GOOGLECALENDAR_FIND_EVENT", "GOOGLECALENDAR_EVENTS_LIST", "GOOGLECALENDAR_LIST_CALENDARS"},
+    "ZOOM": {"ZOOM_LIST_MEETINGS", "ZOOM_GET_A_MEETING", "ZOOM_GET_A_MEETING_SUMMARY", "ZOOM_LIST_MEETING_NOTES"},
 }
 
 

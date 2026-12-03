@@ -11,7 +11,7 @@ import logging
 import time
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,9 +22,15 @@ from app.models.agent import Agent
 from app.models.conversation import Conversation, Message
 from app.models.organization import Organization
 from app.models.user import User
-from app.schemas.chat import ChatRequest, ChatResponse
+from app.schemas.chat import AttachmentExtractResponse, ChatRequest, ChatResponse
+from app.services.ai.file_extractor import (
+    MAX_UPLOAD_BYTES,
+    FileExtractionError,
+    extract_file_for_chat,
+)
 from app.services.ai.langgraph_pipeline import (
     PipelineResult,
+    _redis,
     run_langgraph_pipeline,
     run_langgraph_pipeline_stream,
 )
@@ -190,6 +196,104 @@ async def _get_rag_chunks(org: Organization, query: str, db: AsyncSession) -> li
     return []
 
 
+_CONV_ATTACHMENTS_FALLBACK: dict[str, list[str]] = {}
+_CONV_ATTACHMENTS_TTL_S = 86_400
+_CONV_ATTACHMENTS_MAX_TOTAL_CHARS = 28_000
+
+
+async def _merge_conversation_attachments(
+    org_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    new_attachments: list[str] | None,
+) -> list[str] | None:
+    """Persist and retrieve uploaded file contents across turns in a conversation."""
+    key = f"chat:attachments:{org_id}:{conversation_id}"
+    incoming = [a for a in (new_attachments or []) if isinstance(a, str) and a.strip()]
+
+    stored: list[str] = []
+    redis_client = None
+    try:
+        redis_client = await _redis()
+        raw = await redis_client.get(key)
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                stored = [s for s in parsed if isinstance(s, str) and s.strip()]
+    except Exception:
+        stored = []
+
+    if not stored and key in _CONV_ATTACHMENTS_FALLBACK:
+        stored = list(_CONV_ATTACHMENTS_FALLBACK[key])
+
+    if incoming:
+        merged: list[str] = list(stored)
+        for item in incoming:
+            if item not in merged:
+                merged.append(item)
+        # Keep the most recent attachments within the total character budget.
+        kept: list[str] = []
+        used = 0
+        for item in reversed(merged):
+            if kept and used + len(item) > _CONV_ATTACHMENTS_MAX_TOTAL_CHARS:
+                continue
+            kept.append(item)
+            used += len(item)
+        merged = list(reversed(kept))
+
+        _CONV_ATTACHMENTS_FALLBACK[key] = merged
+        if len(_CONV_ATTACHMENTS_FALLBACK) > 500:
+            oldest = next(iter(_CONV_ATTACHMENTS_FALLBACK))
+            _CONV_ATTACHMENTS_FALLBACK.pop(oldest, None)
+        if redis_client is not None:
+            try:
+                await redis_client.set(key, json.dumps(merged), ex=_CONV_ATTACHMENTS_TTL_S)
+            except Exception:
+                pass
+        return merged
+
+    return stored or None
+
+
+# ──────────────────────────────────────────────────────────────────
+# POST /chat/attachments/extract — parse uploaded files for AI chat
+# ──────────────────────────────────────────────────────────────────
+
+@router.post("/attachments/extract", response_model=AttachmentExtractResponse)
+async def extract_chat_attachment(
+    file: UploadFile = File(...),
+    org: Organization = Depends(get_current_org),
+    user: User = Depends(require_chat_permission),
+) -> AttachmentExtractResponse:
+    """Extract readable text & structured summaries from an uploaded chat file."""
+    _ = org, user
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File '{file.filename or 'upload'}' exceeds the 15 MB upload limit.",
+        )
+
+    try:
+        extracted = extract_file_for_chat(
+            data=data,
+            filename=file.filename or "uploaded_file",
+            content_type=file.content_type,
+        )
+    except FileExtractionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return AttachmentExtractResponse(
+        filename=extracted.filename,
+        file_type=extracted.file_type,
+        size_bytes=extracted.size_bytes,
+        summary=extracted.summary,
+        content=extracted.content,
+        formatted_content=extracted.to_prompt_block(),
+        char_count=extracted.char_count,
+        truncated=extracted.truncated,
+    )
+
+
 # ──────────────────────────────────────────────────────────────────
 # POST /chat/send — standard round-trip
 # ──────────────────────────────────────────────────────────────────
@@ -258,6 +362,12 @@ async def send_message(
     )
     memory_block = memory_manager.build_memory_block(memory_facts)
 
+    resolved_attachments = await _merge_conversation_attachments(
+        org_id=org.id,
+        conversation_id=conversation.id,
+        new_attachments=body.attachments,
+    )
+
     # Run the LangGraph zero-hallucination pipeline
     pipeline_result: PipelineResult = await run_langgraph_pipeline(
         org=org,
@@ -271,7 +381,7 @@ async def send_message(
         tone=body.tone,
         currency=body.currency,
         memory=body.memory,
-        attachments=body.attachments,
+        attachments=resolved_attachments,
         memory_block=memory_block,
     )
 
@@ -426,6 +536,11 @@ async def stream_message(
     )
     history = list(history_result.scalars().all())
     rag_chunks = await _get_rag_chunks(org, body.content, db)
+    resolved_attachments = await _merge_conversation_attachments(
+        org_id=org.id,
+        conversation_id=conversation.id,
+        new_attachments=body.attachments,
+    )
 
     # Set up the cancel signal and the pre-pipeline bookkeeping.
     import asyncio
@@ -506,7 +621,7 @@ async def stream_message(
                 tone=body.tone,
                 currency=body.currency,
                 memory=body.memory,
-                attachments=body.attachments,
+                attachments=resolved_attachments,
                 cancel_event=cancel_event,
                 memory_block=memory_block,
             ):
@@ -602,8 +717,20 @@ async def stream_message(
                 ):
                     await _deduct_credit_once()
 
-            # Drain the buffer at the end of the stream.
+            # Drain the buffer at the end of the stream and ensure final_answer
+            # (e.g. clarify_first templated text, grounding footer, or redacted text)
+            # is persisted on the assistant message row.
             await _persist_assistant_partial()
+            if final_answer and nonlocal_assistant_msg.content != final_answer:
+                nonlocal_assistant_msg.content = final_answer
+                try:
+                    await db.commit()
+                except Exception as exc:
+                    logger.warning("Final answer persist failed: %s", exc)
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
 
             # Set conversation.last_message_at so the sidebar
             # list (added in PR4) shows the right order.

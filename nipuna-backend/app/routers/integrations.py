@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID
 
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +25,10 @@ from app.schemas.integration import (
 from app.utils.audit import log_action
 
 from app.utils.encryption import encrypt
+from app.services.mcp.composio_gateway import (
+    TOOLKITS_REQUIRING_CREDENTIALS,
+    canonicalize_provider_name,
+)
 from app.services.mcp.gateway import AVAILABLE_PROVIDERS, composio_gateway, check_tool_connectivity
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
@@ -127,16 +131,51 @@ async def list_available_integrations() -> list[AvailableIntegrationResponse]:
     Tags (e.g. 'Popular', 'New', 'Indian Market') are metadata-only labels
     defined in AVAILABLE_PROVIDERS and never stored in the database.
     """
-    return [
-        AvailableIntegrationResponse(
-            provider=provider,
-            display_name=meta["display_name"],
-            description=meta.get("description"),
-            category=meta.get("category"),
-            tags=meta.get("tags", []),
+    from app.config import get_settings
+
+    settings = get_settings()
+    gstn_has_global_key = bool(getattr(settings, "gstn_api_key", None))
+
+    items: list[AvailableIntegrationResponse] = []
+    for provider, meta in AVAILABLE_PROVIDERS.items():
+        auth_mode = "OAUTH"
+        cred_fields: list[dict] = []
+        cred_help: str | None = None
+
+        if provider == "TALLY":
+            auth_mode = "DESKTOP_AGENT"
+        elif provider == "GSTN":
+            auth_mode = "NATIVE_OR_API_KEY"
+            if not gstn_has_global_key:
+                cred_help = "Enter your API Setu / GSTN API Key to enable GSTIN verification and filing lookups."
+                cred_fields = [
+                    {
+                        "key": "api_key",
+                        "label": "API Setu / GSTN API Key",
+                        "placeholder": "Your API Setu X-Api-Key",
+                        "secret": True,
+                        "required": True,
+                    }
+                ]
+        elif provider in TOOLKITS_REQUIRING_CREDENTIALS:
+            cred_spec = TOOLKITS_REQUIRING_CREDENTIALS[provider]
+            auth_mode = cred_spec["auth_mode"]
+            cred_fields = cred_spec["fields"]
+            cred_help = cred_spec["subtitle"]
+
+        items.append(
+            AvailableIntegrationResponse(
+                provider=provider,
+                display_name=meta["display_name"],
+                description=meta.get("description"),
+                category=meta.get("category"),
+                tags=meta.get("tags", []),
+                auth_mode=auth_mode,
+                credential_fields=cred_fields,
+                credential_help=cred_help,
+            )
         )
-        for provider, meta in AVAILABLE_PROVIDERS.items()
-    ]
+    return items
 
 
 @router.get("/callback")
@@ -169,9 +208,15 @@ async def oauth_callback(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid entity_id format")
 
-    tool_name = conn_info.get("tool_name", "").upper()
+    tool_name = canonicalize_provider_name(conn_info.get("tool_name", ""))
     if not tool_name:
         return RedirectResponse(url=f"{frontend_url}/dashboard/integrations?error=unknown_tool")
+
+    conn_status = str(conn_info.get("status", "")).upper()
+    if conn_status in {"FAILED", "EXPIRED", "ERROR"}:
+        return RedirectResponse(
+            url=f"{frontend_url}/dashboard/integrations?error=authorization_{conn_status.lower()}&provider={tool_name}"
+        )
 
     # Find the integration record in our DB
     result = await db.execute(
@@ -242,6 +287,7 @@ async def initialize_integration(
 async def connect_integration(
     integration_id: UUID,
     body: IntegrationConnectRequest,
+    request: Request,
     org: Organization = Depends(get_current_org),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -256,31 +302,113 @@ async def connect_integration(
     if not integration:
         raise HTTPException(status_code=404, detail="Integration not found")
 
-    from app.services.mcp.composio_gateway import COMPOSIO_TOOLS
-    if integration.provider.upper() in COMPOSIO_TOOLS:
-        redirect_url = await composio_gateway.connect_tool(
-            org_id=str(org.id),
-            tool_name=integration.provider,
-            user_id=str(user.id),
+    provider_upper = integration.provider.upper()
+    cfg = body.config or {}
+
+    # Direct API Key / Admin Token support for providers without Composio managed OAuth
+    if provider_upper == "RAZORPAY" and (cfg.get("key_id") or cfg.get("key_secret")):
+        from app.services.mcp.native.direct_providers import validate_razorpay_credentials
+
+        ok, err_detail = await validate_razorpay_credentials(
+            str(cfg.get("key_id") or ""),
+            str(cfg.get("key_secret") or ""),
         )
-        if redirect_url:
-            return {"redirect_url": redirect_url}
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Failed to initiate connection for {integration.provider}. Please make sure COMPOSIO_API_KEY is configured in your .env file."
+        if not ok:
+            raise HTTPException(status_code=400, detail=err_detail or "Invalid Razorpay credentials.")
+
+        integration.status = "connected"
+        integration.credentials_enc = encrypt(
+            json.dumps({"key_id": str(cfg["key_id"]).strip(), "key_secret": str(cfg["key_secret"]).strip()})
+        )
+        integration.sync_health = 100
+        integration.last_synced = datetime.now(timezone.utc)
+        await log_action(db, org_id=org.id, user_id=user.id, action="integration_connected", metadata={"integration_id": str(integration_id), "mode": "api_key"})
+        await db.commit()
+        return IntegrationResponse.model_validate(integration)
+
+    if provider_upper == "SHOPIFY" and cfg.get("subdomain") and cfg.get("access_token"):
+        from app.services.mcp.native.direct_providers import (
+            _clean_shopify_subdomain,
+            validate_shopify_credentials,
+        )
+
+        sub = _clean_shopify_subdomain(str(cfg["subdomain"]))
+        tok = str(cfg["access_token"]).strip()
+        ok, err_detail = await validate_shopify_credentials(sub, tok)
+        if not ok:
+            raise HTTPException(status_code=400, detail=err_detail or "Invalid Shopify store credentials.")
+
+        integration.status = "connected"
+        integration.credentials_enc = encrypt(json.dumps({"subdomain": sub, "access_token": tok}))
+        integration.sync_health = 100
+        integration.last_synced = datetime.now(timezone.utc)
+        await log_action(db, org_id=org.id, user_id=user.id, action="integration_connected", metadata={"integration_id": str(integration_id), "mode": "admin_token"})
+        await db.commit()
+        return IntegrationResponse.model_validate(integration)
+
+    from app.services.mcp.composio_gateway import COMPOSIO_TOOLS
+    if provider_upper in COMPOSIO_TOOLS:
+        from app.config import get_settings
+
+        settings = get_settings()
+        callback_url = settings.composio_redirect_url
+        if not callback_url:
+            if settings.frontend_url:
+                callback_url = f"{settings.frontend_url.rstrip('/')}/api/v1/integrations/callback"
+            else:
+                callback_url = str(request.url_for("oauth_callback"))
+
+        kwargs: dict[str, Any] = {
+            "org_id": str(org.id),
+            "tool_name": integration.provider,
+            "user_id": str(user.id),
+            "redirect_url": callback_url,
+        }
+        if cfg:
+            kwargs["config"] = cfg
+
+        try:
+            redirect_url = await composio_gateway.connect_tool(**kwargs)
+        except TypeError:
+            redirect_url = await composio_gateway.connect_tool(
+                org_id=str(org.id),
+                tool_name=integration.provider,
+                user_id=str(user.id),
             )
 
-    if integration.provider in ["TALLY", "GSTN"]:
-        is_reachable = await check_tool_connectivity(integration.provider, org_id=str(org.id))
+        if redirect_url:
+            return {"redirect_url": redirect_url}
+
+        last_err = getattr(composio_gateway, "last_connect_error", None)
+        if last_err and str(last_err).startswith("CREDENTIALS_REQUIRED:"):
+            raise HTTPException(
+                status_code=400,
+                detail=str(last_err).split(":", 2)[-1],
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to initiate connection for {integration.provider}. Please make sure COMPOSIO_API_KEY is configured in your .env file."
+        )
+
+    if provider_upper == "TALLY":
+        is_reachable = await check_tool_connectivity("TALLY", org_id=str(org.id))
         if not is_reachable:
             raise HTTPException(
                 status_code=400,
-                detail=f"Could not connect to {integration.provider} server. Please ensure the native agent is running."
+                detail="Could not connect to TALLY server. Please ensure the Nipuna Desktop agent is running."
+            )
+
+    if provider_upper == "GSTN":
+        org_api_key = str(cfg.get("api_key") or "").strip()
+        is_reachable = bool(org_api_key) or await check_tool_connectivity("GSTN", org_id=str(org.id))
+        if not is_reachable:
+            raise HTTPException(
+                status_code=400,
+                detail="GSTN API key is not configured. Provide your API Setu / GSTN API Key or set GSTN_API_KEY on the server."
             )
 
     integration.status = "connected"
-    integration.credentials_enc = encrypt(json.dumps(body.config))
+    integration.credentials_enc = encrypt(json.dumps(cfg))
     integration.sync_health = 100
     integration.last_synced = datetime.now(timezone.utc)
 
@@ -319,7 +447,12 @@ async def disconnect_integration(
         if integration.provider.upper() in COMPOSIO_TOOLS:
             disconnected = await composio_gateway.disconnect_connection(integration.composio_connection_id)
             if not disconnected:
-                raise HTTPException(status_code=502, detail="Failed to disconnect integration provider")
+                import logging
+                logging.getLogger(__name__).warning(
+                    "Composio remote disconnect returned false for %s (%s); clearing local state anyway.",
+                    integration.provider,
+                    integration.composio_connection_id,
+                )
 
     integration.status = "disconnected"
     integration.credentials_enc = None
