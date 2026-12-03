@@ -43,7 +43,7 @@ function updateUI(s) {
       idle:           'Sign in with your Nipuna account to get started.',
       authenticating: 'Opening your browser to complete sign-in…',
       connecting:     'Establishing connection to Nipuna backend…',
-      error:          s.lastError || 'An error occurred.',
+      error:          'Unable to connect to Nipuna. Check the details below and try again.',
     }[status] || '';
   }
 

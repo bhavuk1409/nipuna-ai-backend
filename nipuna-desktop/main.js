@@ -85,7 +85,7 @@ function startCallbackServer() {
         return;
       }
 
-      // Respond immediately with a nice page
+      // Respond immediately with a Nipuna-themed confirmation page
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!DOCTYPE html>
 <html>
@@ -93,83 +93,97 @@ function startCallbackServer() {
   <meta charset="UTF-8">
   <title>Nipuna Desktop — Connected</title>
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Geist:wght@400;500;600;700&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap');
+    * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: 'Inter', -apple-system, sans-serif;
-      background: #f7f7f4;
-      color: #0f0f10;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #f2f0ee;
+      background-image:
+        linear-gradient(to right, #e2dfdb 1px, transparent 1px),
+        linear-gradient(to bottom, #e2dfdb 1px, transparent 1px);
+      background-size: 96px 96px;
+      color: #202020;
       display: flex;
       align-items: center;
       justify-content: center;
-      height: 100vh;
-      margin: 0;
+      min-height: 100vh;
       padding: 20px;
+      -webkit-font-smoothing: antialiased;
     }
     .card {
       text-align: center;
       background: #ffffff;
-      border: 1px solid rgba(0, 0, 0, 0.06);
-      border-radius: 12px;
-      padding: 40px;
+      border: 1px solid #d2ceca;
+      border-radius: 0;
+      padding: 36px 32px;
       width: 100%;
-      max-width: 360px;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.02), 0 20px 48px -20px rgba(0,0,0,0.06);
+      max-width: 400px;
     }
-    .check-icon {
-      width: 48px;
-      height: 48px;
-      background: #f0fdf4;
-      border: 1px solid #d1fae5;
-      border-radius: 50%;
-      display: flex;
+    .tag-row {
+      display: inline-flex;
       align-items: center;
-      justify-content: center;
-      color: #047857;
-      margin: 0 auto 20px;
+      gap: 6px;
+      margin-bottom: 16px;
+      font-family: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
     }
-    .check-icon svg {
-      width: 20px;
-      height: 20px;
+    .tag-index {
+      background: #ed4f00;
+      color: #ffffff;
+      padding: 2px 6px;
+    }
+    .tag-label {
+      background: #f2f0ee;
+      border: 1px solid #d2ceca;
+      color: #6d6d6d;
+      padding: 2px 8px;
     }
     h1 {
-      font-family: 'Geist', sans-serif;
-      font-size: 20px;
-      font-weight: 600;
+      font-size: 22px;
+      font-weight: 500;
       margin-bottom: 8px;
       letter-spacing: -0.03em;
+      color: #202020;
     }
     p {
-      color: #6b6b70;
+      color: #6d6d6d;
       font-size: 13px;
       line-height: 1.5;
     }
     @media (prefers-color-scheme: dark) {
       body {
-        background: #0c0c0e;
-        color: #f3f3f7;
+        background-color: #171717;
+        background-image:
+          linear-gradient(to right, #232323 1px, transparent 1px),
+          linear-gradient(to bottom, #232323 1px, transparent 1px);
+        color: #f3f3f5;
       }
       .card {
-        background: #141416;
-        border-color: rgba(255, 255, 255, 0.06);
-        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15), 0 20px 48px -20px rgba(0,0,0,0.4);
+        background: #202020;
+        border-color: #3d3b3b;
       }
-      .check-icon {
-        background: rgba(16, 185, 129, 0.12);
-        border-color: rgba(16, 185, 129, 0.2);
-        color: #34d399;
+      .tag-label {
+        background: #171717;
+        border-color: #3d3b3b;
+        color: #b2aeaa;
+      }
+      h1 {
+        color: #f3f3f5;
       }
       p {
-        color: #8e8e93;
+        color: #b2aeaa;
       }
     }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="check-icon">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="20 6 9 17 4 12"></polyline>
-      </svg>
+    <div class="tag-row">
+      <span class="tag-index">01</span>
+      <span class="tag-label">CONNECTED</span>
     </div>
     <h1>You're connected!</h1>
     <p>You can close this tab and return to the Nipuna Desktop app.</p>
@@ -197,6 +211,16 @@ function startCallbackServer() {
       resolve();
     });
   });
+}
+
+function formatError(err, fallback = 'Connection failed') {
+  if (!err) return fallback;
+  if (err.message) return err.message;
+  if (Array.isArray(err.errors) && err.errors.length > 0) {
+    const first = err.errors[0];
+    return first?.message || first?.code || fallback;
+  }
+  return err.code || fallback;
 }
 
 // ─── Token Exchange ───────────────────────────────────────────────────────────
@@ -233,7 +257,7 @@ function exchangeToken(opaqueToken) {
       });
     });
 
-    req.on('error', (err) => reject(new Error(`Cannot reach backend: ${err.message}`)));
+    req.on('error', (err) => reject(new Error(`Cannot reach backend: ${formatError(err, 'Connection refused')}`)));
     req.write(body);
     req.end();
   });
@@ -301,11 +325,12 @@ function connectAgentWebSocket(jwt) {
 
     ws.on('error', (err) => {
       clearTimeout(timeout);
-      console.error('Agent WebSocket error:', err.message);
+      const msg = formatError(err, 'Connection failed');
+      console.error('Agent WebSocket error:', msg);
       if (!state.connected) {
-        reject(new Error(`WebSocket error: ${err.message}`));
+        reject(new Error(`WebSocket error: ${msg}`));
       } else {
-        setState({ lastError: err.message });
+        setState({ lastError: msg });
       }
     });
   });
