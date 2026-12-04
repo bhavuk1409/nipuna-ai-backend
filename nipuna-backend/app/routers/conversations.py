@@ -316,10 +316,11 @@ async def get_conversation(
         # Cross-user 404 — don't leak existence.
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    from sqlalchemy import case
     msgs_res = await db.execute(
         select(Message)
         .where(Message.conversation_id == conv.id)
-        .order_by(Message.created_at.asc())
+        .order_by(Message.created_at.asc(), case((Message.role == "user", 0), else_=1), Message.id.asc())
     )
     msgs = list(msgs_res.scalars().all())
     return ConversationDetail(

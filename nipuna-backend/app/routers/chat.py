@@ -8,8 +8,10 @@ Endpoints:
 
 import json
 import logging
+import re
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -44,6 +46,17 @@ async def require_chat_permission(
 ) -> User:
     """Any authenticated org member can use AI chat."""
     return user
+
+
+_LEGACY_SUFFIX_RE = re.compile(
+    r"\s*\((?:Please answer concisely\.|Please provide a detailed and comprehensive answer\.|Please answer in a professional and business-friendly tone\.|Please display all financial figures in [A-Z]{3} / [₹$€]\.|Please answer this query independently, ignoring any previous context\.)\)",
+    re.IGNORECASE,
+)
+
+
+def _clean_user_prompt(text: str) -> str:
+    cleaned = _LEGACY_SUFFIX_RE.sub("", text or "").strip()
+    return cleaned or (text or "").strip()
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -303,11 +316,14 @@ async def send_message(
         conversation_id=body.conversation_id,
     )
 
+    clean_content = _clean_user_prompt(body.content)
+    user_ts = datetime.now(timezone.utc)
     # Save user message
     user_msg = Message(
         conversation_id=conversation.id,
         role="user",
-        content=body.content,
+        content=clean_content,
+        created_at=user_ts,
     )
     db.add(user_msg)
     await db.flush()
@@ -316,23 +332,24 @@ async def send_message(
     # fire-and-forget. Pure function, no LLM. The block is inside
     # the (sync) request scope so we just do it inline; the result
     # is a single UPDATE.
-    if not conversation.title and body.content:
+    if not conversation.title and clean_content:
         from app.services.conversations.titler import generate_title
-        new_title = generate_title(body.content)
+        new_title = generate_title(clean_content)
         if new_title:
             conversation.title = new_title
             await db.flush()
 
     # Load full history
+    from sqlalchemy import case
     history_result = await db.execute(
         select(Message)
         .where(Message.conversation_id == conversation.id)
-        .order_by(Message.created_at)
+        .order_by(Message.created_at.asc(), case((Message.role == "user", 0), else_=1), Message.id.asc())
     )
     history = list(history_result.scalars().all())
 
     # RAG search for relevant knowledge-base chunks
-    rag_chunks = await _get_rag_chunks(org, body.content, db)
+    rag_chunks = await _get_rag_chunks(org, clean_content, db)
 
     # PR4 — fetch the user's top memories and render the
     # ``KNOWN FACTS ABOUT THIS USER`` block for the system prompt.
@@ -368,11 +385,13 @@ async def send_message(
         user_id=str(user.id),
     )
 
-    # Save final AI response
+    # Save final AI response (strictly after user_msg.created_at)
+    assistant_ts = max(datetime.now(timezone.utc), user_ts + timedelta(milliseconds=1))
     assistant_msg = Message(
         conversation_id=conversation.id,
         role="assistant",
         content=pipeline_result.answer,
+        created_at=assistant_ts,
     )
     db.add(assistant_msg)
 
@@ -485,19 +504,22 @@ async def stream_message(
         conversation_id=body.conversation_id,
     )
 
+    clean_content = _clean_user_prompt(body.content)
+    user_ts = datetime.now(timezone.utc)
     # Save user message
     user_msg = Message(
         conversation_id=conversation.id,
         role="user",
-        content=body.content,
+        content=clean_content,
+        created_at=user_ts,
     )
     db.add(user_msg)
     await db.flush()
 
     # PR4 — generate a sidebar title from the first user message.
-    if not conversation.title and body.content:
+    if not conversation.title and clean_content:
         from app.services.conversations.titler import generate_title
-        new_title = generate_title(body.content)
+        new_title = generate_title(clean_content)
         if new_title:
             conversation.title = new_title
             await db.flush()
@@ -512,13 +534,14 @@ async def stream_message(
     memory_block = memory_manager.build_memory_block(memory_facts)
 
     # Load history
+    from sqlalchemy import case
     history_result = await db.execute(
         select(Message)
         .where(Message.conversation_id == conversation.id)
-        .order_by(Message.created_at)
+        .order_by(Message.created_at.asc(), case((Message.role == "user", 0), else_=1), Message.id.asc())
     )
     history = list(history_result.scalars().all())
-    rag_chunks = await _get_rag_chunks(org, body.content, db)
+    rag_chunks = await _get_rag_chunks(org, clean_content, db)
     resolved_attachments = await _merge_conversation_attachments(
         org_id=org.id,
         conversation_id=conversation.id,
@@ -532,11 +555,13 @@ async def stream_message(
     # incrementally as tokens arrive. The row starts empty; on
     # disconnect, we set `truncated_at = now()` and commit whatever
     # we have so the user sees a partial answer.
+    assistant_ts = max(datetime.now(timezone.utc), user_ts + timedelta(milliseconds=1))
     assistant_msg = Message(
         conversation_id=conversation.id,
         role="assistant",
         content="",
         tokens_used=0,
+        created_at=assistant_ts,
     )
     db.add(assistant_msg)
     await db.flush()
@@ -873,6 +898,7 @@ async def get_chat_history(
             )
             conversation = conv_result.scalar_one_or_none()
             if conversation:
+                from sqlalchemy import case
                 msgs_result = await db.execute(
                     select(Message)
                     .where(
@@ -880,7 +906,7 @@ async def get_chat_history(
                         Message.role.in_(["user", "assistant"]),
                         Message.tool_call.is_(False),
                     )
-                    .order_by(Message.created_at.desc())
+                    .order_by(Message.created_at.desc(), case((Message.role == "assistant", 0), else_=1), Message.id.desc())
                     .limit(limit)
                 )
                 msgs = list(reversed(msgs_result.scalars().all()))
@@ -914,6 +940,7 @@ async def get_chat_history(
     if not conversation:
         return {"conversation_id": None, "messages": []}
 
+    from sqlalchemy import case
     msgs_result = await db.execute(
         select(Message)
         .where(
@@ -921,7 +948,7 @@ async def get_chat_history(
             Message.role.in_(["user", "assistant"]),
             Message.tool_call.is_(False),
         )
-        .order_by(Message.created_at.desc())
+        .order_by(Message.created_at.desc(), case((Message.role == "assistant", 0), else_=1), Message.id.desc())
         .limit(limit)
     )
     msgs = list(reversed(msgs_result.scalars().all()))
