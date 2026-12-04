@@ -35,4 +35,5 @@ jobs:
         env:
           ENV: test
           ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          CLERK_WEBHOOK_SECRET: "whsec_dGVzdF9zZWNyZXRfZm9yX2NpX3Rlc3Rz"
         run: python -m pytest -q
