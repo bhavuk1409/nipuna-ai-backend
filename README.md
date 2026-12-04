@@ -159,10 +159,13 @@ HTML email templates for Clerk auth flows (`verification_code.html`,
 
 ---
 
-## Tooling
+## Tooling & CI/CD
 
-- **lefthook.yml** — git hooks config (currently the stock example; not yet
-  wired to real lint/test commands).
+- **CI (`.github/workflows/ci.yml`)**: Runs `pytest -q` in `nipuna-backend/` on every push and PR to `main`.
+- **CD (`.github/workflows/deploy.yml`)**: Deploys `nipuna-backend/` to EC2 and runs `alembic upgrade head` on push to `main`.
+- **Desktop Releases**: `nipuna-desktop` installers (`.dmg` / `.exe`) are published on [GitHub Releases](https://github.com/bhavuk1409/nipuna-ai-backend/releases) and served via `GET /api/v1/integrations/download/{os}`.
+- **Docs**: See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+- **lefthook.yml**: Git hooks configuration.
 
 ---
 

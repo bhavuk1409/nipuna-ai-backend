@@ -1,28 +1,31 @@
-# Python virtual environment and cache
+# Python virtual environment, cache, and test artifacts
 .venv/
+venv/
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
 .pytest_cache/
+.coverage
+htmlcov/
 
 # Node dependencies and build output
 node_modules/
 dist/
-!nipuna-desktop/dist/
-nipuna-desktop/dist/*
-!nipuna-desktop/dist/Nipuna Desktop-0.1.0-arm64.dmg
-!nipuna-desktop/dist/Nipuna Desktop Setup 0.1.0.exe
+nipuna-desktop/dist/
 .output/
 .vercel/
 cdk.out/
 
-# Environment configurations and secrets
+# Environment configurations, databases, and logs
 .env
-.env.local
+.env.*
+!.env.example
 .dev_vars
-test.db
 *.db
+*.sqlite
+*.log
 
 # OS specific files
 .DS_Store
 Thumbs.db
-nipuna-desktop/dist/
