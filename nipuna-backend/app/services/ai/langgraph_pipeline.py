@@ -698,7 +698,13 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
         last_user = str(last_user or "")
 
     has_attachments = bool(state.get("attachments"))
+    has_prior_turns = len(messages) > 1
     route = classify_route(last_user)
+    if has_prior_turns and route.route == "clarify_first":
+        route = type(route)(
+            route="unknown",
+            reason="follow-up turn with conversation history",
+        )
     if has_attachments and route.route == "clarify_first":
         if callback:
             await callback(StreamEvent(
