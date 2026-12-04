@@ -703,7 +703,7 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
         if callback:
             await callback(StreamEvent(
                 type="thinking",
-                content="Route: direct_answer (attached file content available for direct analysis)",
+                content="Analyzing attached files...",
             ))
         return {
             "route": "direct_answer",
@@ -711,9 +711,17 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
         }
 
     if callback:
+        _route_labels = {
+            "direct_answer": "Preparing response...",
+            "rag_only": "Searching knowledge base...",
+            "clarify_first": "Checking details...",
+            "single_tool": "Checking connected integrations...",
+            "multi_tool": "Checking connected integrations...",
+            "unknown": "Understanding your request...",
+        }
         await callback(StreamEvent(
             type="thinking",
-            content=f"Route: {route.route} ({route.reason})",
+            content=_route_labels.get(route.route, "Understanding your request..."),
         ))
 
     # query_datasources=False is a hard short-circuit — no tools,
@@ -722,7 +730,7 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
         if callback:
             await callback(StreamEvent(
                 type="thinking",
-                content="Data sources disabled — answering directly.",
+                content="Answering directly (data sources disabled)...",
             ))
         return {
             "route": "direct_answer",
@@ -856,12 +864,14 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
     )
 
     if callback:
+        msg = (
+            f"Ready with {len(connected_map)} connected integration(s)..."
+            if connected_map
+            else "Preparing response..."
+        )
         await callback(StreamEvent(
             type="thinking",
-            content=(
-                f"Loaded {len(tools)} tools from {len(connected_map)} "
-                f"connected integrations (route={route})."
-            ),
+            content=msg,
         ))
 
     return {
@@ -1076,10 +1086,7 @@ async def node_postcheck(state: GraphState, config: RunnableConfig) -> dict:
     if callback:
         await callback(StreamEvent(
             type="thinking",
-            content=(
-                f"Draft contains anti-pattern '{bad}'. "
-                f"Rewriting (attempt {rewrites + 1}/2)..."
-            ),
+            content="Refining response for accuracy...",
         ))
 
     messages = list(state.get("messages", []))
