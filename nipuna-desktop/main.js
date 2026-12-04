@@ -491,14 +491,16 @@ function startMcpServer() {
 
   const env = {
     ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
     PORT: String(state.mcpServerPort),
     TALLY_PORT: '9000',
     MCP_DOMAIN: `http://localhost:${state.mcpServerPort}`,
     PASSWORD: 'nipuna-desktop',
   };
 
-  // cwd must be the MCP server root so its own node_modules are found
-  mcpProcess = spawn('node', [mcpServerScript], { env, cwd: mcpServerDir, stdio: 'pipe' });
+  // Use Electron's built-in Node runtime (ELECTRON_RUN_AS_NODE=1) so packaged
+  // GUI apps never fail with ENOENT when Node/nvm is not in the OS GUI PATH.
+  mcpProcess = spawn(process.execPath, [mcpServerScript], { env, cwd: mcpServerDir, stdio: 'pipe' });
 
   mcpProcess.stdout.on('data', (data) => {
     const lines = data.toString().split('\n');
