@@ -26,12 +26,13 @@ jobs:
       - name: Install dependencies
         working-directory: nipuna-backend
         run: |
-          pip install --upgrade pip
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install pytest pytest-asyncio httpx aiosqlite
 
       - name: Run backend test suite
         working-directory: nipuna-backend
         env:
           ENV: test
           ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        run: pytest -q
+        run: python -m pytest -q
