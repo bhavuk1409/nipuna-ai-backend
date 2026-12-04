@@ -199,7 +199,12 @@ async def oauth_callback(
     if not conn_info:
         return RedirectResponse(url=f"{frontend_url}/dashboard/integrations?error=connection_not_found")
 
-    resolved_entity_id = entity_id or conn_info.get("entity_id")
+    # Always trust Composio's authoritative entity_id for this connection.
+    # Reject if a caller-supplied entity_id query param disagrees.
+    conn_entity_id = conn_info.get("entity_id")
+    if entity_id and conn_entity_id and str(entity_id) != str(conn_entity_id):
+        return RedirectResponse(url=f"{frontend_url}/dashboard/integrations?error=entity_mismatch")
+    resolved_entity_id = conn_entity_id or entity_id
     if not resolved_entity_id:
         return RedirectResponse(url=f"{frontend_url}/dashboard/integrations?error=missing_entity_id")
 

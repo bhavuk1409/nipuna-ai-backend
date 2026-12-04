@@ -395,6 +395,154 @@ GSTN_TOOLS = [
     }
 ]
 
+RAZORPAY_DIRECT_TOOLS = [
+    {
+        "name": "RAZORPAY_FETCH_ALL_PAYMENTS",
+        "description": "Fetch recent payments from Razorpay",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "Number of payments to fetch (max 100)"},
+                "skip": {"type": "integer", "description": "Number of records to skip"},
+            },
+        },
+        "provider": "RAZORPAY",
+        "action": "RAZORPAY_FETCH_ALL_PAYMENTS",
+    },
+    {
+        "name": "RAZORPAY_FETCH_ALL_INVOICES",
+        "description": "Fetch invoices from Razorpay",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "Number of invoices to fetch"},
+            },
+        },
+        "provider": "RAZORPAY",
+        "action": "RAZORPAY_FETCH_ALL_INVOICES",
+    },
+    {
+        "name": "RAZORPAY_FETCH_ORDERS",
+        "description": "Fetch orders from Razorpay",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "Number of orders to fetch"},
+            },
+        },
+        "provider": "RAZORPAY",
+        "action": "RAZORPAY_FETCH_ORDERS",
+    },
+    {
+        "name": "RAZORPAY_FETCH_REFUNDS",
+        "description": "Fetch refunds from Razorpay",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "Number of refunds to fetch"},
+            },
+        },
+        "provider": "RAZORPAY",
+        "action": "RAZORPAY_FETCH_REFUNDS",
+    },
+    {
+        "name": "RAZORPAY_LIST_SETTLEMENTS",
+        "description": "List settlements from Razorpay",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "Number of settlements to fetch"},
+            },
+        },
+        "provider": "RAZORPAY",
+        "action": "RAZORPAY_LIST_SETTLEMENTS",
+    },
+    {
+        "name": "RAZORPAY_LIST_DISPUTES",
+        "description": "List payment disputes from Razorpay",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "description": "Number of disputes to fetch"},
+            },
+        },
+        "provider": "RAZORPAY",
+        "action": "RAZORPAY_LIST_DISPUTES",
+    },
+]
+
+SHOPIFY_DIRECT_TOOLS = [
+    {
+        "name": "SHOPIFY_GET_ORDER_LIST",
+        "description": "Fetch orders from Shopify store",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Number of orders to fetch (max 250)"},
+                "status": {"type": "string", "description": "Order status: open, closed, cancelled, or any"},
+            },
+        },
+        "provider": "SHOPIFY",
+        "action": "SHOPIFY_GET_ORDER_LIST",
+    },
+    {
+        "name": "SHOPIFY_COUNT_ORDER",
+        "description": "Count total orders in Shopify store",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "description": "Order status: open, closed, cancelled, or any"},
+            },
+        },
+        "provider": "SHOPIFY",
+        "action": "SHOPIFY_COUNT_ORDER",
+    },
+    {
+        "name": "SHOPIFY_GET_PRODUCTS",
+        "description": "Fetch products from Shopify store",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Number of products to fetch"},
+            },
+        },
+        "provider": "SHOPIFY",
+        "action": "SHOPIFY_GET_PRODUCTS",
+    },
+    {
+        "name": "SHOPIFY_COUNT_PRODUCTS",
+        "description": "Count total products in Shopify store",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+        "provider": "SHOPIFY",
+        "action": "SHOPIFY_COUNT_PRODUCTS",
+    },
+    {
+        "name": "SHOPIFY_GET_CUSTOMERS_SEARCH",
+        "description": "Search customers in Shopify store",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query (name, email, phone)"},
+            },
+        },
+        "provider": "SHOPIFY",
+        "action": "SHOPIFY_GET_CUSTOMERS_SEARCH",
+    },
+    {
+        "name": "SHOPIFY_GET_CUSTOMERS_COUNT",
+        "description": "Count total customers in Shopify store",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+        "provider": "SHOPIFY",
+        "action": "SHOPIFY_GET_CUSTOMERS_COUNT",
+    },
+]
+
 PROVIDER_TOOLS_MAPPING = {
     "GMAIL": GMAIL_TOOLS,
     "SLACK": SLACK_TOOLS,
@@ -403,6 +551,8 @@ PROVIDER_TOOLS_MAPPING = {
     "NOTION": NOTION_TOOLS,
     "TALLY": TALLY_TOOLS,
     "GSTN": GSTN_TOOLS,
+    "RAZORPAY": RAZORPAY_DIRECT_TOOLS,
+    "SHOPIFY": SHOPIFY_DIRECT_TOOLS,
 }
 
 

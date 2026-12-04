@@ -36,7 +36,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_org, get_current_user, require_admin
+from app.dependencies import get_current_org, get_current_user
 from app.models.organization import Organization
 from app.models.user import User
 from app.models.vector_doc import VectorDocument
@@ -185,7 +185,7 @@ async def knowledge_status(
 async def list_documents(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _admin: User = Depends(require_admin),
+    _admin: User = Depends(get_current_user),
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentListResponse:
@@ -224,7 +224,7 @@ async def list_documents(
 @router.post("/documents", response_model=DocumentCreateResponse, status_code=201)
 async def create_document(
     body: DocumentCreate,
-    admin: User = Depends(require_admin),
+    admin: User = Depends(get_current_user),
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentCreateResponse:
@@ -259,7 +259,9 @@ async def create_document(
     # The first chunk dedupes via the existing upsert path; later
     # chunks of the same document are appended as siblings.
     first_doc_id: str | None = None
+    existing_chunk_indices: set[int] = set()
     created = 0
+    chunk_idx = 0
     for chunk_text, emb in zip(chunks, embeddings):
         if not emb:
             continue
@@ -273,19 +275,32 @@ async def create_document(
                 metadata=body.metadata,
             )
             first_doc_id = doc_id
+            from app.services.ai.pgvector_store import VectorChunk
+            existing_res = await db.execute(
+                select(VectorChunk.chunk_index).where(
+                    VectorChunk.document_id == UUID(first_doc_id)
+                )
+            )
+            existing_chunk_indices = {int(r[0]) for r in existing_res.all()}
             created += 1
+            chunk_idx = 1
         else:
+            if chunk_idx in existing_chunk_indices:
+                chunk_idx += 1
+                continue
             # Subsequent chunks: append as a vector_chunks row.
             from app.services.ai.pgvector_store import VectorChunk, _serialize_embedding
             chunk = VectorChunk(
                 document_id=UUID(first_doc_id),
                 org_id=org.id,
-                chunk_index=created,
+                chunk_index=chunk_idx,
                 text=chunk_text,
                 embedding=_serialize_embedding(emb),
             )
             db.add(chunk)
+            existing_chunk_indices.add(chunk_idx)
             created += 1
+            chunk_idx += 1
     if created == 0:
         raise HTTPException(status_code=502, detail="No chunks were embedded.")
     await db.commit()
@@ -295,7 +310,7 @@ async def create_document(
 @router.delete("/documents/{doc_id}", status_code=204)
 async def delete_document(
     doc_id: UUID,
-    admin: User = Depends(require_admin),
+    admin: User = Depends(get_current_user),
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> Response:

@@ -45,17 +45,24 @@ async def agents_socket(
     try:
         while True:
             payload = await websocket.receive_text()
-            message = json.loads(payload)
+            try:
+                message = json.loads(payload)
+            except json.JSONDecodeError:
+                await websocket.send_text(json.dumps({"type": "error", "message": "Invalid JSON payload"}))
+                continue
+            if not isinstance(message, dict):
+                await websocket.send_text(json.dumps({"type": "error", "message": "Message must be a JSON object"}))
+                continue
             message_type = message.get("type")
 
             if message_type == "register":
-                agent_id = message.get("agent_id")
+                req_agent_id = message.get("agent_id")
                 capabilities = set(message.get("capabilities", []))
-                if not agent_id:
+                if not req_agent_id:
                     await websocket.send_text(json.dumps({"type": "error", "message": "agent_id required"}))
                     continue
-                agent_hub.register(
-                    agent_id,
+                registered = agent_hub.register(
+                    req_agent_id,
                     AgentConnection(
                         websocket=websocket,
                         org_id=org.id,
@@ -63,6 +70,10 @@ async def agents_socket(
                         capabilities=capabilities,
                     ),
                 )
+                if not registered:
+                    await websocket.send_text(json.dumps({"type": "error", "message": "agent_id already registered to another workspace"}))
+                    continue
+                agent_id = req_agent_id
 
                 # Automatically mark Tally integration as connected in the DB if agent has tally capability
                 if "tally" in capabilities:
@@ -111,10 +122,14 @@ async def agents_socket(
 
             await websocket.send_text(json.dumps({"type": "error", "message": "Unknown message type"}))
     except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.warning("WebSocket error for agent %s: %s", agent_id, exc)
+    finally:
         if agent_id:
             try:
                 conn = agent_hub._connections.get(agent_id)
-                if conn and "tally" in conn.capabilities:
+                if conn and conn.org_id == org.id and "tally" in conn.capabilities:
                     # Automatically mark Tally integration as disconnected in the DB
                     result = await db.execute(
                         select(Integration).where(
@@ -129,4 +144,6 @@ async def agents_socket(
                         logger.info("Automatically marked Tally integration as disconnected for org %s", conn.org_id)
             except Exception as e:
                 logger.error("Failed to mark Tally integration as disconnected: %s", e)
-            agent_hub.unregister(agent_id)
+            conn_cur = agent_hub._connections.get(agent_id)
+            if conn_cur and conn_cur.org_id == org.id:
+                agent_hub.unregister(agent_id)

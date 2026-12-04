@@ -270,6 +270,7 @@ class GraphState(TypedDict, total=False):
     agent: Agent
     db: AsyncSession
     conversation_id: str
+    user_id: str | None
     rag_chunks: list[dict]
 
     # Routing
@@ -345,6 +346,7 @@ VOICE & TONE:
 - Format Unix timestamps into readable dates and times (e.g., `Dec 3, 2026 · 11:07 UTC`).
 - Present lists of emails, messages, tickets, tasks, deals, meetings, or orders as a clean, scannable numbered list (`**Title/Subject**`, From/Owner, Date, concise summary, and `[Open](url)` link if available). Avoid wide 5-6 column tables that clip horizontally.
 - When drafting or sending emails on behalf of the user (e.g. Gmail send/draft tools), write at an executive standard: specific descriptive subject line, polite personal greeting, concise structured paragraphs or crisp bullets for key figures/dates, explicit next steps with owners/deadlines, and a clean professional sign-off with zero filler or AI self-reference.
+- For Tally ERP & accounting reports (Trial Balance, Profit & Loss, Balance Sheet, Ledger Balance/Statement, Stock Summary/Balance, Bills Outstanding): present key totals, opening/closing balances, net profit/loss, and overdue receivables/payables clearly with the reporting period. When a Tally tool requires `fromDate`/`toDate` and the user did not specify dates, default to the current Indian Financial Year (April 1 to the current date).
 - Keep responses clean and natural: never output HTML (`<!DOCTYPE html>`), raw JSON payloads, `[SOURCE: ...]` tags, internal action slugs, unrequested database IDs, or meta-disclaimers about API responses.
 - Match the tone preference when set (professional, friendly, concise, technical).
 """
@@ -391,6 +393,7 @@ trust the current turn.
 
 _CONTEXT_STATE_BLOCK = """\
 CONTEXT STATE:
+- Current date (UTC): {current_date}
 - Tools loaded: {tools_count}
 - RAG: {rag_status}
 - Tool calls so far: {tool_calls_made}
@@ -471,7 +474,9 @@ def _build_system_prompt_for_state(
         f"{len(rag_chunks)} chunk(s), top score {rag_chunks[0].get('score', 0):.2f}"
         if rag_chunks else "0 chunks (knowledge base empty or RAG disabled)"
     )
+    from datetime import datetime, timezone
     context_state = _CONTEXT_STATE_BLOCK.format(
+        current_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         tools_count=len(tools),
         rag_status=rag_status,
         tool_calls_made=tool_calls_made,
@@ -553,11 +558,35 @@ def _enforce_grounding_for_state(answer: str, tool_evidence: dict[str, str]) -> 
 # Circuit breaker (Redis) + per-tool cache (Redis)
 # ──────────────────────────────────────────────────────────────────
 
+_REDIS_CLIENT: Any = None
+_REDIS_FAILED_AT: float = 0.0
+_REDIS_RETRY_COOLDOWN_S: float = 15.0
+
+
+class _NoOpRedis:
+    async def get(self, *_a: Any, **_k: Any) -> str | None: return None
+    async def set(self, *_a: Any, **_k: Any) -> None: return None
+    async def incr(self, *_a: Any, **_k: Any) -> int: return 0
+    async def expire(self, *_a: Any, **_k: Any) -> None: return None
+    async def delete(self, *_a: Any, **_k: Any) -> None: return None
+    async def ttl(self, *_a: Any, **_k: Any) -> int: return -1
+    async def aclose(self) -> None: return None
+
+
 async def _redis() -> Any:
-    """Lazy Redis client. Falls back to a no-op if Redis is
-    unreachable so a single broken dependency doesn't take the
-    chat offline.
+    """Shared lazy Redis client with connection pooling. Falls back to a
+    no-op if Redis is unreachable so a single broken dependency doesn't
+    take the chat offline.
     """
+    global _REDIS_CLIENT, _REDIS_FAILED_AT
+
+    if _REDIS_CLIENT is not None:
+        return _REDIS_CLIENT
+
+    now = time.monotonic()
+    if _REDIS_FAILED_AT and (now - _REDIS_FAILED_AT) < _REDIS_RETRY_COOLDOWN_S:
+        return _NoOpRedis()
+
     try:
         from app.config import get_settings
         import redis.asyncio as redis_async
@@ -565,22 +594,14 @@ async def _redis() -> Any:
             get_settings().redis_url,
             decode_responses=True,
         )
-        # Single ping to confirm liveness; if it fails, swap to
-        # the no-op.
         await client.ping()
+        _REDIS_CLIENT = client
+        _REDIS_FAILED_AT = 0.0
         return client
     except Exception as exc:
+        _REDIS_FAILED_AT = now
         logger.debug("Redis unavailable, using no-op: %s", exc)
-
-    class _NoOp:
-        async def get(self, *_a: Any, **_k: Any) -> str | None: return None
-        async def set(self, *_a: Any, **_k: Any) -> None: return None
-        async def incr(self, *_a: Any, **_k: Any) -> int: return 0
-        async def expire(self, *_a: Any, **_k: Any) -> None: return None
-        async def delete(self, *_a: Any, **_k: Any) -> None: return None
-        async def ttl(self, *_a: Any, **_k: Any) -> int: return -1
-        async def aclose(self) -> None: return None
-    return _NoOp()
+        return _NoOpRedis()
 
 
 async def _cb_state(r: Any, key: str) -> str:
@@ -749,28 +770,65 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
     if route in ("direct_answer",):
         logger.info("Route direct_answer — skipping tool load.")
     else:
-        # Prioritize providers explicitly mentioned in the user's query so they
-        # are never crowded out when many integrations are connected.
+        # Prioritize providers explicitly mentioned in the user's query OR whose
+        # tools match query keywords so they are never crowded out when many
+        # integrations are connected.
         q_lower = last_user.lower()
-        provider_items = list(connected_map.items())
-        provider_items.sort(
-            key=lambda kv: (
-                0 if kv[0].lower().replace("_", " ") in q_lower or kv[0].lower() in q_lower else 1,
-                kv[0],
+        q_tokens = {w for w in re.findall(r"[a-z0-9]+", q_lower) if len(w) > 2}
+
+        def _provider_sort_key(kv: tuple[str, list[dict]]) -> tuple[int, int, str]:
+            prov, defs = kv
+            p_up = prov.upper()
+            name_match = (
+                0
+                if p_up.lower().replace("_", " ") in q_lower or p_up.lower() in q_lower
+                else 1
             )
-        )
+            candidate_defs = (
+                PROVIDER_TOOLS_MAPPING.get(p_up, [])
+                if p_up in NATIVE_PROVIDERS
+                else (defs or [])[:12]
+            )
+            tool_hits = 0
+            if q_tokens and candidate_defs:
+                for td in candidate_defs:
+                    hay = f"{td.get('name', '')} {td.get('description', '')}".lower()
+                    tool_hits += sum(1 for tok in q_tokens if tok in hay)
+            return (name_match, -tool_hits, prov)
+
+        provider_items = list(connected_map.items())
+        provider_items.sort(key=_provider_sort_key)
 
         # Dynamically allocate per-provider slice within MAX_TOOLS_TOTAL
         per_provider = max(3, min(MAX_TOOLS_PER_PROVIDER, MAX_TOOLS_TOTAL // max(1, len(provider_items))))
         if len(provider_items) <= 3:
             per_provider = MAX_TOOLS_PER_PROVIDER
 
+        def _tool_relevance_key(tool: dict) -> tuple[int, str]:
+            name = (tool.get("name") or "").lower()
+            desc = (tool.get("description") or "").lower()
+            haystack = f"{name} {desc}"
+            hits = sum(1 for tok in q_tokens if tok in haystack)
+            return (-hits, name)
+
         for provider, definitions in provider_items:
             if len(tools) >= MAX_TOOLS_TOTAL:
                 break
             p = provider.upper()
             if p in NATIVE_PROVIDERS:
-                curated = PROVIDER_TOOLS_MAPPING.get(p, [])[:per_provider]
+                all_curated = list(PROVIDER_TOOLS_MAPPING.get(p, []))
+                # Rank curated tools by relevance to the user's query so specialized
+                # tools (e.g. Tally bills_outstanding, ledger_balance, stock_summary)
+                # are never crowded out; give TALLY up to 12 slots when few providers
+                # are connected or Tally is explicitly mentioned.
+                if q_tokens:
+                    all_curated.sort(key=_tool_relevance_key)
+                native_limit = (
+                    12
+                    if p == "TALLY" and (len(provider_items) <= 2 or "tally" in q_lower)
+                    else per_provider
+                )
+                curated = all_curated[:native_limit]
                 for tool in curated:
                     if len(tools) >= MAX_TOOLS_TOTAL:
                         break
@@ -1024,9 +1082,21 @@ async def node_postcheck(state: GraphState, config: RunnableConfig) -> dict:
             ),
         ))
 
+    messages = list(state.get("messages", []))
+    messages.append(
+        SystemMessage(
+            content=(
+                f"Your previous draft used the prohibited hedging phrase '{bad}'. "
+                "Rewrite your answer directly from the retrieved tool results, knowledge base, "
+                "or attachments. State exact facts or clearly explain what is missing without hedging."
+            )
+        )
+    )
+
     return {
         "final_answer": None,
         "postcheck_rewrites": rewrites + 1,
+        "messages": messages,
     }
 
 
@@ -1096,7 +1166,7 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
                 await _audit_tool_call(
                     db=db,
                     org_id=org.id,
-                    user_id=getattr(org, "_user_id_for_audit", None),
+                    user_id=state.get("user_id") or getattr(org, "_user_id_for_audit", None),
                     conversation_id=state["conversation_id"],
                     message_id=None,
                     tool_name=provider,
@@ -1106,6 +1176,13 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
                     latency_ms=0,
                     success=False,
                     error_class="circuit_open",
+                )
+                new_messages.append(
+                    ToolMessage(
+                        content=tool_evidence[fn_name],
+                        tool_call_id=call_id,
+                        name=fn_name,
+                    )
                 )
                 continue
 
@@ -1135,6 +1212,7 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
                         ))
 
             if not cached:
+                sql_err: str | None = None
                 # SQL validation for tools that run SQL.
                 if requires_sql_validation(provider, action):
                     cleaned, sql_err = safe_sql_params(provider, action, args)
@@ -1165,9 +1243,15 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
                     ckey = await _cache_key(str(org.id), provider, action, args)
                     await _cache_set(redis, ckey, result_dict)
 
-                # Circuit breaker accounting.
+                # Circuit breaker accounting (count both raised exceptions and
+                # provider-returned error payloads, excluding SQL validation errors).
                 cb_key = f"cb:{org.id}:{fn_name}"
-                if exc is not None:
+                tool_failed = exc is not None or (
+                    not sql_err
+                    and isinstance(result_dict, dict)
+                    and bool(result_dict.get("error"))
+                )
+                if tool_failed:
                     new_state = await _cb_record_failure(redis, cb_key)
                     logger.warning(
                         "Tool %s failed; breaker=%s (latency=%dms)",
@@ -1190,7 +1274,7 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
                 tool_call=True,
                 tool_name=provider,
                 tool_action=action,
-                tool_result=json.dumps(result_dict),
+                tool_result=json.dumps(result_dict, default=str),
             )
 
             # Audit row.
@@ -1202,7 +1286,7 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
             await _audit_tool_call(
                 db=db,
                 org_id=org.id,
-                user_id=getattr(org, "_user_id_for_audit", None),
+                user_id=state.get("user_id") or getattr(org, "_user_id_for_audit", None),
                 conversation_id=state["conversation_id"],
                 message_id=None,
                 tool_name=provider,
@@ -1229,10 +1313,7 @@ async def node_execute_tools(state: GraphState, config: RunnableConfig) -> dict:
                     tool_result=result_str[:300] + "..." if len(result_str) > 300 else result_str,
                 ))
     finally:
-        try:
-            await redis.aclose()
-        except Exception:
-            pass
+        pass
 
     # Refresh the system prompt with the new tool_evidence.
     if new_messages and isinstance(new_messages[0], SystemMessage):
@@ -1584,9 +1665,7 @@ def _after_route(state: GraphState) -> Literal["build_tools", "llm_call", "final
     if route == "clarify_first":
         return "finalize"
     if route in ("direct_answer", "rag_only"):
-        # These can still use tools if the LLM wants to, but we
-        # bias toward llm_call first.
-        return "build_tools"
+        return "llm_call"
     return "build_tools"
 
 
@@ -1642,6 +1721,7 @@ async def run_langgraph_pipeline(
     memory: bool | None = None,
     attachments: list[str] | None = None,
     memory_block: str = "",
+    user_id: uuid.UUID | str | None = None,
 ) -> PipelineResult:
     if not conversation_history:
         return PipelineResult(
@@ -1675,6 +1755,7 @@ async def run_langgraph_pipeline(
         agent=agent,
         db=db,
         conversation_id=conversation_id or "",
+        user_id=user_id,
         rag_chunks=rag_chunks or [],
         route="unknown",
         tools=[],
@@ -1732,6 +1813,7 @@ async def run_langgraph_pipeline_stream(
     attachments: list[str] | None = None,
     cancel_event: asyncio.Event | None = None,
     memory_block: str = "",
+    user_id: uuid.UUID | str | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     """Streaming entrypoint. Yields events in real time using an internal async queue.
 
@@ -1762,6 +1844,7 @@ async def run_langgraph_pipeline_stream(
         agent=agent,
         db=db,
         conversation_id=conversation_id or "",
+        user_id=user_id,
         rag_chunks=rag_chunks or [],
         route="unknown",
         tools=[],

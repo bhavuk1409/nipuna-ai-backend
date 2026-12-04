@@ -144,6 +144,7 @@ async def create_onboarding(
         )
         org = org_result.scalar_one_or_none()
 
+    created_org = org is None
     if org is None:
         # Create a brand new org
         effective_clerk_org_id = clerk_org_id
@@ -218,18 +219,7 @@ async def create_onboarding(
         except Exception as exc:
             logger.warning("Failed to upgrade placeholder org in Clerk: %s", exc)
 
-    # Always update the org metadata from the form
-    org.name = body.company_name
-    if body.industry:
-        org.industry = body.industry
-    if body.team_size:
-        org.team_size = body.team_size
-
     # ── 3. Link user → org via OrganizationMember ───────────────────────
-    # Multi-org model: membership is the source of truth. We need
-    # an active `OrganizationMember(user, org, role="admin")` row.
-    # If the user already has an active membership in this org, we
-    # keep it. If not, we add one.
     existing_membership = (await db.execute(
         select(OrganizationMember).where(
             OrganizationMember.user_id == user.id,
@@ -237,12 +227,25 @@ async def create_onboarding(
         )
     )).scalar_one_or_none()
 
+    # Only update org metadata if this request created the org or the user is an admin.
+    is_org_admin = created_org or (
+        existing_membership is not None and existing_membership.role == "admin"
+    )
+    if is_org_admin:
+        org.name = body.company_name
+        if body.industry:
+            org.industry = body.industry
+        if body.team_size:
+            org.team_size = body.team_size
+
     if existing_membership is None:
+        jwt_org_role = str(claims.get("org_role") or "")
+        assigned_role = "admin" if (created_org or "admin" in jwt_org_role.lower()) else "member"
         new_membership = OrganizationMember(
             user_id=user.id,
             org_id=org.id,
             email=user.email.lower(),
-            role="admin",
+            role=assigned_role,
             status="active",
         )
         db.add(new_membership)
@@ -364,6 +367,7 @@ async def skip_onboarding(
     )
     org = org_result.scalar_one_or_none()
 
+    created_org = org is None
     if org is None:
         org = Organization(
             clerk_org_id=placeholder_clerk_org_id,

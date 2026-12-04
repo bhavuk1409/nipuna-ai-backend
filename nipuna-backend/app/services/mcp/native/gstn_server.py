@@ -46,10 +46,15 @@ async def execute_gstn_action(action: str, params: dict, api_key_override: str |
 
 async def _get_gst_returns(params: dict, api_key: str) -> dict:
     """Fetch GST returns for a GSTIN and period."""
-    gstin = params.get("gstin", "")
-    period = params.get("period", "")
+    import re
+    gstin = str(params.get("gstin", "")).strip()
+    period = str(params.get("period", "")).strip()
     if not gstin or not period:
         return {"tool_name": "gstn", "result": None, "error": "Both 'gstin' and 'period' are required."}
+    if not re.fullmatch(r"[A-Za-z0-9]{15}", gstin):
+        return {"tool_name": "gstn", "result": None, "error": "GSTIN must be 15 alphanumeric characters."}
+    if not re.fullmatch(r"[0-9]{6}", period):
+        return {"tool_name": "gstn", "result": None, "error": "Period must be 6 digits (MMYYYY)."}
 
     logger.info("Fetching GST returns for GSTIN=%s, period=%s", gstin, period)
     async with httpx.AsyncClient(timeout=GSTN_TIMEOUT) as client:
@@ -95,9 +100,12 @@ async def _verify_gstin(params: dict, api_key: str) -> dict:
 
 async def _get_taxpayer_details(params: dict, api_key: str) -> dict:
     """Get detailed taxpayer information for a GSTIN."""
-    gstin = params.get("gstin", "")
+    import re
+    gstin = str(params.get("gstin", "")).strip()
     if not gstin:
         return {"tool_name": "gstn", "result": None, "error": "'gstin' is required."}
+    if not re.fullmatch(r"[A-Za-z0-9]{15}", gstin):
+        return {"tool_name": "gstn", "result": None, "error": "GSTIN must be 15 alphanumeric characters."}
 
     logger.info("Fetching taxpayer details for GSTIN: %s", gstin)
     async with httpx.AsyncClient(timeout=GSTN_TIMEOUT) as client:

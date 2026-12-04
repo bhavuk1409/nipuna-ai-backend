@@ -250,6 +250,12 @@ async def execute_tool(
 ) -> dict:
     p_upper = (tool_name or "").upper()
     record = await _load_integration_record(db, org_id, p_upper)
+    if db is not None and record is None:
+        return {
+            "tool_name": p_upper,
+            "result": None,
+            "error": f"Integration '{p_upper}' is not connected for this workspace.",
+        }
     creds = _decrypt_creds(record)
 
     if p_upper == "RAZORPAY" and creds.get("key_id") and creds.get("key_secret"):
@@ -318,7 +324,14 @@ async def get_available_tools_for_org(
     composio_providers: list[str] = []
     for integration in connected:
         provider = integration.provider.upper()
-        if provider in COMPOSIO_TOOLS:
+        # Direct-credential mode for Razorpay / Shopify (no Composio OAuth connection)
+        if (
+            provider in ("RAZORPAY", "SHOPIFY")
+            and not integration.composio_connection_id
+            and integration.credentials_enc
+        ):
+            tools[provider] = PROVIDER_TOOLS_MAPPING.get(provider, [])
+        elif provider in COMPOSIO_TOOLS:
             composio_providers.append(provider)
         elif provider in ("TALLY", "GSTN"):
             tools[provider] = PROVIDER_TOOLS_MAPPING.get(provider, [])

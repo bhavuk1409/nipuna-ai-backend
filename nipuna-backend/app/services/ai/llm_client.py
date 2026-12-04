@@ -58,8 +58,9 @@ class LLMClient:
                 else:
                     break
 
+        logger.error("LLM call failed after retries: %s", last_exc)
         from fastapi import HTTPException
-        raise HTTPException(status_code=503, detail=f"AI service temporarily unavailable: {last_exc}")
+        raise HTTPException(status_code=503, detail="AI service temporarily unavailable. Please try again shortly.")
 
     async def _chat_groq(self, messages: list[dict]) -> str:
         import httpx
@@ -116,8 +117,9 @@ class LLMClient:
                 else:
                     break
 
+        logger.error("LLM call failed after retries: %s", last_exc)
         from fastapi import HTTPException
-        raise HTTPException(status_code=503, detail=f"AI service temporarily unavailable: {last_exc}")
+        raise HTTPException(status_code=503, detail="AI service temporarily unavailable. Please try again shortly.")
 
     async def _chat_groq_with_tools(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
         import httpx

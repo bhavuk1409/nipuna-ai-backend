@@ -277,13 +277,11 @@ async def delete_account(
 async def request_email_code(
     user: User = Depends(get_current_user),
 ) -> dict[str, str]:
+    import secrets
     from app.services.notifications.email import send_email
 
-    # Generate a random 6-digit verification code
-    code = "".join(random.choices("0123456789", k=6))
-    
-    # Log it so developers can see the code if email service is not configured
-    logger.info("SECURITY CODE GENERATED: User %s code is %s", user.email, code)
+    # Cryptographically random 6-digit verification code (never log plaintext OTP)
+    code = "".join(secrets.choice("0123456789") for _ in range(6))
 
     # Send code via email
     from app.services.notifications.templates import render_verification_code_email
@@ -301,17 +299,28 @@ async def request_email_code(
     except Exception as e:
         logger.error("Failed to send verification email: %s", e)
 
-    # Generate a secure signature of the code
+    # Generate a secure signature of the code with a single-use nonce
     settings = get_settings()
+    hmac_secret = settings.clerk_secret_key or settings.encryption_key
+    if not hmac_secret:
+        raise HTTPException(status_code=500, detail="Verification service is not configured")
+
     expiry = int(time.time()) + 600  # 10 minutes
-    message = f"{user.id}:{code}:{expiry}"
+    nonce = secrets.token_hex(8)
+    message = f"{user.id}:{code}:{expiry}:{nonce}"
     sig = hmac.new(
-        (settings.clerk_secret_key or "default_secret").encode(),
+        hmac_secret.encode(),
         message.encode(),
-        hashlib.sha256
+        hashlib.sha256,
     ).hexdigest()
 
-    return {"signature": f"{expiry}:{sig}"}
+    return {"signature": f"{expiry}:{nonce}:{sig}"}
+
+
+# Track used OTP nonces and failed attempts in-memory (with TTL cleanup)
+_OTP_USED_NONCES: dict[str, int] = {}
+_OTP_FAILED_ATTEMPTS: dict[str, int] = {}
+_OTP_MAX_ATTEMPTS = 5
 
 
 @router.post("/verify-email-code")
@@ -325,26 +334,53 @@ async def verify_email_code(
     if not entered_code or not signature:
         raise HTTPException(status_code=400, detail="Code and signature are required")
 
+    parts = signature.split(":")
+    if len(parts) == 3:
+        expiry_str, nonce, sig = parts
+    elif len(parts) == 2:
+        expiry_str, sig = parts
+        nonce = ""
+    else:
+        raise HTTPException(status_code=400, detail="Invalid signature format")
+
     try:
-        expiry_str, sig = signature.split(":", 1)
         expiry = int(expiry_str)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid signature format")
 
-    if time.time() > expiry:
+    now = int(time.time())
+    if now > expiry:
         raise HTTPException(status_code=400, detail="Verification code has expired")
 
+    # Purge expired entries
+    for k in [k for k, exp in _OTP_USED_NONCES.items() if exp < now]:
+        _OTP_USED_NONCES.pop(k, None)
+        _OTP_FAILED_ATTEMPTS.pop(k, None)
+
+    nonce_key = f"{user.id}:{nonce or sig}"
+    if nonce_key in _OTP_USED_NONCES:
+        raise HTTPException(status_code=400, detail="Verification code has already been used")
+    if _OTP_FAILED_ATTEMPTS.get(nonce_key, 0) >= _OTP_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many failed verification attempts. Request a new code.")
+
     settings = get_settings()
-    message = f"{user.id}:{entered_code}:{expiry_str}"
+    hmac_secret = settings.clerk_secret_key or settings.encryption_key
+    if not hmac_secret:
+        raise HTTPException(status_code=500, detail="Verification service is not configured")
+
+    message = f"{user.id}:{entered_code}:{expiry_str}:{nonce}" if nonce else f"{user.id}:{entered_code}:{expiry_str}"
     expected_sig = hmac.new(
-        (settings.clerk_secret_key or "default_secret").encode(),
+        hmac_secret.encode(),
         message.encode(),
-        hashlib.sha256
+        hashlib.sha256,
     ).hexdigest()
 
     if not hmac.compare_digest(expected_sig, sig):
+        _OTP_FAILED_ATTEMPTS[nonce_key] = _OTP_FAILED_ATTEMPTS.get(nonce_key, 0) + 1
         raise HTTPException(status_code=400, detail="Incorrect verification code")
 
+    _OTP_USED_NONCES[nonce_key] = expiry
+    _OTP_FAILED_ATTEMPTS.pop(nonce_key, None)
     return {"verified": True}
 
 

@@ -68,6 +68,21 @@ _ALLOWED_ENTITIES: tuple[str, ...] = (
     "Voucher",
     "StockItem",
     "Company",
+    # Tally MCP DuckDB cached report tables
+    "list_master",
+    "chart_of_accounts",
+    "trial_balance",
+    "profit_loss",
+    "balance_sheet",
+    "stock_summary",
+    "ledger_balance",
+    "stock_item_balance",
+    "bills_outstanding",
+    "ledger_account",
+    "stock_item_account",
+    "ledgers",
+    "vouchers",
+    "stockitems",
     # GSTN
     "returns",
     "invoices",
@@ -109,16 +124,38 @@ def _extract_limit(sql_upper: str) -> int | None:
 
 
 def _has_table_allowlist_hit(sql_upper: str) -> bool:
-    """True if any of the allowed entities appears in the FROM/JOIN/INTO clause.
+    """True if FROM/JOIN clauses reference only allowed entities (or CTEs).
 
-    This is a coarse check: we look at the *whole* uppercased query
-    for any of the allow-listed tokens. That's intentionally lenient
-    — a strict FROM-only check would miss JOINs and CTEs.
+    Extracts table identifiers after FROM and JOIN (excluding string
+    literals) so a query like ``SELECT * FROM secrets WHERE 'Ledger' = 'Ledger'``
+    cannot bypass the allowlist.
     """
-    for entity in _ALLOWED_ENTITIES:
-        if entity.upper() in sql_upper:
-            return True
-    return False
+    allowed_upper = {e.upper() for e in _ALLOWED_ENTITIES}
+
+    # Collect CTE names defined in WITH <name> AS (...)
+    cte_names = {
+        m.group(1).upper()
+        for m in re.finditer(r"(?:WITH|,)\s+([A-Z_][A-Z0-9_]*)\s+AS\s*\(", sql_upper)
+    }
+
+    # Strip single-quoted string literals before scanning FROM/JOIN
+    no_strings = re.sub(r"'[^']*'", " ", sql_upper)
+    tables = re.findall(
+        r"\b(?:FROM|JOIN)\s+([`\"\[]?\$?[A-Z_][A-Z0-9_.$]*[`\"\]]?)",
+        no_strings,
+    )
+    if not tables:
+        return False
+
+    for raw in tables:
+        cleaned = raw.strip("`\"[]")
+        # Support optional schema prefix like tally.$Ledger -> $Ledger
+        base = cleaned.split(".")[-1]
+        if base in cte_names:
+            continue
+        if cleaned not in allowed_upper and base not in allowed_upper:
+            return False
+    return True
 
 
 def validate_sql(sql: str) -> tuple[bool, str]:

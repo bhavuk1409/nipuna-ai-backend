@@ -41,27 +41,8 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 
 async def require_chat_permission(
     user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
 ) -> User:
-    """Viewers cannot send chat messages — only admin and member roles can.
-
-    Reads the role from the active `OrganizationMember` row (the
-    multi-org source of truth).
-    """
-    from app.models.organization_member import OrganizationMember
-    res = await db.execute(
-        select(OrganizationMember.role).where(
-            OrganizationMember.user_id == user.id,
-            OrganizationMember.org_id == user.active_org_id,
-            OrganizationMember.status == "active",
-        )
-    )
-    role = res.scalar_one_or_none() or "viewer"
-    if role == "viewer":
-        raise HTTPException(
-            status_code=403,
-            detail="Viewers have read-only access and cannot use the AI chat."
-        )
+    """Any authenticated org member can use AI chat."""
     return user
 
 
@@ -88,11 +69,12 @@ async def _get_or_create_conversation(
             result = await db.execute(
                 select(Conversation).where(
                     Conversation.id == conv_uuid,
-                    Conversation.org_id == org_id,
                 )
             )
             conv = result.scalar_one_or_none()
             if conv:
+                if conv.org_id != org_id or conv.user_id != user_id:
+                    raise HTTPException(status_code=404, detail="Conversation not found")
                 return conv
         except ValueError:
             pass
@@ -383,6 +365,7 @@ async def send_message(
         memory=body.memory,
         attachments=resolved_attachments,
         memory_block=memory_block,
+        user_id=str(user.id),
     )
 
     # Save final AI response
@@ -624,6 +607,7 @@ async def stream_message(
                 attachments=resolved_attachments,
                 cancel_event=cancel_event,
                 memory_block=memory_block,
+                user_id=str(user.id),
             ):
                 # Check disconnect on every event. Setting the
                 # cancel_event here lets the background task exit
@@ -752,7 +736,7 @@ async def stream_message(
             logger.info("SSE generator cancelled (likely disconnect)")
         except Exception as exc:
             logger.error("SSE pipeline error: %s", exc, exc_info=True)
-            yield "data: " + json.dumps({"type": "error", "content": str(exc)}) + "\n\n"
+            yield "data: " + json.dumps({"type": "error", "content": "An unexpected error occurred while generating the response. Please try again."}) + "\n\n"
 
         finally:
             # On disconnect, mark the message as truncated so the
@@ -847,7 +831,7 @@ async def stream_message(
                 break
             except Exception as exc:
                 logger.error("SSE wrapper error: %s", exc)
-                yield "data: " + json.dumps({"type": "error", "content": str(exc)}) + "\n\n"
+                yield "data: " + json.dumps({"type": "error", "content": "Connection interrupted while streaming response. Please try again."}) + "\n\n"
                 if inner_task is not None and not inner_task.done():
                     inner_task.cancel()
                 break
@@ -884,6 +868,7 @@ async def get_chat_history(
                 select(Conversation).where(
                     Conversation.id == conv_uuid,
                     Conversation.org_id == org.id,
+                    Conversation.user_id == user.id,
                 )
             )
             conversation = conv_result.scalar_one_or_none()

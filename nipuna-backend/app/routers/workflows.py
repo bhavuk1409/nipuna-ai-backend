@@ -428,11 +428,12 @@ async def resume_workflow(
 ) -> WorkflowRunResponse:
     """Resume a workflow paused on a `waiting_approval` node.
 
-    Loads the original execution, verifies it belongs to this workflow/org
-    and is still waiting, then runs the engine from the approval node
-    forward with the decision injected into the context. Persists the
-    resumed result as a new execution row.
+    Loads the original execution, atomically claims it so concurrent
+    requests cannot double-resume, then runs the engine from the
+    approval node forward with the decision injected into the context.
     """
+    from sqlalchemy import update as sa_update
+
     workflow = await _get_workflow_or_404(workflow_id, org, db)
 
     original = await db.execute(
@@ -450,6 +451,23 @@ async def resume_workflow(
             status_code=409,
             detail=f"Execution is not waiting for approval (current status: {orig_execution.status})",
         )
+
+    # Atomically claim the waiting_approval execution so two concurrent
+    # approve/reject requests cannot both execute downstream side effects.
+    claim_res = await db.execute(
+        sa_update(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == orig_execution.id,
+            WorkflowExecution.status == "waiting_approval",
+        )
+        .values(status=f"resolving:{body.decision}")
+    )
+    if (claim_res.rowcount or 0) == 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Execution was already claimed or resolved by another request.",
+        )
+    await db.flush()
 
     # Find the approval node in the workflow graph. There can be at most one
     # in the paused timeline (the engine halts on the first waiting_approval).
@@ -504,6 +522,7 @@ async def resume_workflow(
         logs=result.logs,
     )
     db.add(new_execution)
+    await db.flush()
 
     # Mark the original execution as resolved (no longer waiting).
     orig_execution.status = f"resolved:{body.decision}"
@@ -516,7 +535,7 @@ async def resume_workflow(
         metadata={
             "workflow_id": str(workflow.id),
             "execution_id": str(orig_execution.id),
-            "new_execution_id": None,  # filled in after flush
+            "new_execution_id": str(new_execution.id),
             "decision": body.decision,
             "dry_run": dry_run,
         },

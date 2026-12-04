@@ -99,7 +99,10 @@ async def execute_razorpay_action(action: str, params: dict[str, Any], creds: di
     path = endpoint_map.get(act)
     if not path:
         if act == "RAZORPAY_FETCH_ORDERS_BY_ID" and query_params.get("order_id"):
-            path = f"orders/{query_params.pop('order_id')}"
+            oid = str(query_params.pop("order_id")).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", oid):
+                return {"tool_name": "RAZORPAY", "result": None, "error": "Invalid Razorpay order_id format."}
+            path = f"orders/{oid}"
         elif "PAYMENT" in act:
             path = "payments"
         elif "INVOICE" in act:
@@ -144,7 +147,9 @@ async def execute_shopify_action(action: str, params: dict[str, Any], creds: dic
         path = "orders.json"
         query_params.setdefault("status", "any")
     elif act in ("SHOPIFY_GET_ORDER", "SHOPIFY_GET_ORDERSBY_ID") and query_params.get("order_id"):
-        oid = query_params.pop("order_id")
+        oid = str(query_params.pop("order_id")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", oid):
+            return {"tool_name": "SHOPIFY", "result": None, "error": "Invalid Shopify order_id format."}
         path = f"orders/{oid}.json"
     elif act == "SHOPIFY_COUNT_ORDER":
         path = "orders/count.json"

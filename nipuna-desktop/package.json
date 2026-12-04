@@ -24,14 +24,22 @@
       "output": "dist"
     },
     "files": [
-      "**/*"
+      "**/*",
+      "!**/.DS_Store"
     ],
     "extraResources": [
       {
         "from": "../nipuna-backend/1766393040_tally_mcp_server_v6",
-        "to": "tally-mcp-server"
+        "to": "tally-mcp-server",
+        "filter": [
+          "**/*",
+          "!**/.DS_Store",
+          "!.env",
+          "!.env.*"
+        ]
       }
     ],
+    "afterSign": "scripts/afterSign.js",
     "win": {
       "target": "nsis"
     },

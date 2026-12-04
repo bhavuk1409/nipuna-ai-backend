@@ -7,7 +7,7 @@ const WebSocket = require('ws');
 
 let mainWindow = null;
 
-const IS_PROD = app.isPackaged;
+const IS_PROD = app.isPackaged || process.env.NIPUNA_ENV === 'prod';
 
 const state = {
   authUrl: IS_PROD ? 'https://www.nipunaai.in/desktop-auth' : 'http://localhost:8080/desktop-auth',

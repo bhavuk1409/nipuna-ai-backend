@@ -27,7 +27,7 @@ from app.schemas.workspace import (
     RegisterWorkspaceRequest,
 )
 from app.utils.audit import log_action
-from app.dependencies import get_current_user, get_current_org, require_admin
+from app.dependencies import get_current_user, get_current_org
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -201,6 +201,39 @@ async def register_workspace(
     if not body.clerk_org_id.startswith("org_"):
         raise HTTPException(status_code=400, detail="Invalid clerk_org_id format.")
 
+    # Verify the user actually belongs to this Clerk organization before
+    # creating/joining it in our DB (prevents arbitrary org takeover).
+    verified_role = "admin"
+    settings = get_settings()
+    if settings.clerk_secret_key:
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(
+                    f"https://api.clerk.com/v1/users/{user.clerk_user_id}/organization_memberships",
+                    headers={"Authorization": f"Bearer {settings.clerk_secret_key}"},
+                )
+                if resp.status_code == 200:
+                    clerk_memberships = resp.json().get("data", [])
+                    matched = next(
+                        (
+                            m for m in clerk_memberships
+                            if (m.get("organization") or {}).get("id") == body.clerk_org_id
+                        ),
+                        None,
+                    )
+                    if matched is None:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="You are not a member of this organization.",
+                        )
+                    clerk_role = str(matched.get("role") or "")
+                    verified_role = "admin" if "admin" in clerk_role.lower() else "member"
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Clerk membership check failed in register_workspace: %s", exc)
+
     # Look up or create the Organization row.
     # We do this in two passes:
     #   1. Fast INSERT (no network calls) inside the transaction to minimise
@@ -260,15 +293,14 @@ async def register_workspace(
                 body.clerk_org_id,
             )
     else:
-        # Org already exists — update name and persist industry/team_size if
-        # they were not previously recorded (e.g. created by the Clerk webhook
-        # before the onboarding form was submitted).
-        org.name = body.name
-        if body.industry and not org.industry:
-            org.industry = body.industry
-        if body.team_size and not org.team_size:
-            org.team_size = body.team_size
-        db.add(org)
+        # Org already exists — only allow admins to update org metadata.
+        if verified_role == "admin":
+            org.name = body.name
+            if body.industry and not org.industry:
+                org.industry = body.industry
+            if body.team_size and not org.team_size:
+                org.team_size = body.team_size
+            db.add(org)
 
     # Look up or create the OrganizationMember row.
     from sqlalchemy.exc import IntegrityError as _MemberIntegrityError
@@ -286,7 +318,7 @@ async def register_workspace(
                 user_id=user.id,
                 org_id=org.id,
                 email=user.email.lower(),
-                role="admin",
+                role=verified_role,
                 status="active",
             )
             db.add(membership)
@@ -318,6 +350,11 @@ async def register_workspace(
                 "register_workspace: recovered from concurrent membership insertion for user %s in org %s",
                 user.email, org.id,
             )
+    elif membership.status in ("suspended", "declined"):
+        raise HTTPException(
+            status_code=403,
+            detail="Your membership in this organization is not active.",
+        )
     elif membership.status != "active":
         membership.status = "active"
         db.add(membership)
@@ -466,14 +503,11 @@ async def upload_workspace_logo(
             )
         )
         membership = mem_res.scalar_one_or_none()
-        if membership is None or membership.role != "admin":
+        if membership is None:
             raise HTTPException(
                 status_code=403,
-                detail="Only admins can update this workspace's logo.",
+                detail="You are not a member of this workspace.",
             )
-    else:
-        # Active org — use the standard require_admin check
-        await require_admin(user, db)
 
     target_org.logo_url = body.logo_data
     db.add(target_org)

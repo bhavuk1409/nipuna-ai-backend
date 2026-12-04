@@ -126,6 +126,7 @@ async def run_chat_pipeline(
                 tool_name=provider,
                 action=action,
                 params=params,
+                db=db,
             )
             
             # Update the Message DB record with the execution result

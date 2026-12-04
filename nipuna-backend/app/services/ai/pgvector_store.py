@@ -219,10 +219,10 @@ async def search(
         sql = text(
             """
             SELECT id, document_id, text,
-                   1 - (embedding::vector(1536) <=> :q_vec) AS score
+                   1 - (embedding::vector(1536) <=> CAST(:q_vec AS vector(1536))) AS score
               FROM vector_chunks
-             WHERE org_id = :org_id
-             ORDER BY embedding::vector(1536) <=> :q_vec ASC
+             WHERE org_id = CAST(:org_id AS uuid)
+             ORDER BY embedding::vector(1536) <=> CAST(:q_vec AS vector(1536)) ASC
              LIMIT :k
             """
         )

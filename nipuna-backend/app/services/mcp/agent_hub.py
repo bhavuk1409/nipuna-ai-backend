@@ -23,8 +23,16 @@ class AgentHub:
         self._connections: dict[str, AgentConnection] = {}
         self._pending: dict[str, asyncio.Future] = {}
 
-    def register(self, agent_id: str, connection: AgentConnection) -> None:
+    def register(self, agent_id: str, connection: AgentConnection) -> bool:
+        existing = self._connections.get(agent_id)
+        if existing is not None and existing.org_id != connection.org_id:
+            logger.warning(
+                "Rejected cross-org agent_id registration: agent_id=%s existing_org=%s new_org=%s",
+                agent_id, existing.org_id, connection.org_id,
+            )
+            return False
         self._connections[agent_id] = connection
+        return True
 
     def unregister(self, agent_id: str) -> None:
         self._connections.pop(agent_id, None)
@@ -72,9 +80,8 @@ class AgentHub:
         future: asyncio.Future = loop.create_future()
         self._pending[call_id] = future
 
-        await connection.websocket.send_text(json.dumps(payload))
-
         try:
+            await connection.websocket.send_text(json.dumps(payload))
             result = await asyncio.wait_for(future, timeout=timeout)
             return result
         except asyncio.TimeoutError:
@@ -82,6 +89,12 @@ class AgentHub:
                 "tool_name": provider.lower(),
                 "result": None,
                 "error": "Desktop agent timed out while executing the tool.",
+            }
+        except Exception as exc:
+            return {
+                "tool_name": provider.lower(),
+                "result": None,
+                "error": f"Failed to communicate with desktop agent: {exc}",
             }
         finally:
             self._pending.pop(call_id, None)
