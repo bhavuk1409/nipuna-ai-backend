@@ -33,7 +33,7 @@ def test_render_verification_code_email_escapes_and_formats():
     assert "alice+&lt;test&gt;@acme.com" in html
     assert "<script>" not in html
     assert "Expires in 10 minutes" in html
-    assert "#dadce0" in html
+    assert "#d2ceca" in html
 
 
 def test_render_welcome_email_includes_company_and_features():
