@@ -42,14 +42,19 @@ _DESKTOP_DIST_DEFAULTS: dict[str, tuple[str, str]] = {
     "win": ("Nipuna Desktop Setup 0.1.0.exe", "application/octet-stream"),
 }
 
+_DESKTOP_GITHUB_RELEASE_URLS: dict[str, str] = {
+    "mac": "https://github.com/bhavuk1409/nipuna-ai-backend/releases/latest/download/Nipuna.Desktop-0.1.0-arm64.dmg",
+    "win": "https://github.com/bhavuk1409/nipuna-ai-backend/releases/latest/download/Nipuna.Desktop.Setup.0.1.0.exe",
+}
+
 
 @router.get("/download/{os}")
 async def download_desktop_app(os: str):
-    """Serve the Nipuna Desktop installer binary.
+    """Serve or redirect to the latest Nipuna Desktop installer binary.
 
-    The base directory is resolved from the DESKTOP_DIST_DIR environment
-    variable so the path is not hardcoded to any developer's home directory.
-    Falls back to a path relative to the project root for local development.
+    If `DESKTOP_DIST_DIR` is explicitly configured and contains the file,
+    it is served directly. Otherwise redirects to the latest GitHub Release
+    asset (configurable via `DESKTOP_MAC_DOWNLOAD_URL` / `DESKTOP_WIN_DOWNLOAD_URL`).
     """
     import os as os_module
     from pathlib import Path
@@ -60,26 +65,19 @@ async def download_desktop_app(os: str):
 
     filename, media_type = _DESKTOP_DIST_DEFAULTS[os_key]
 
-    # Prefer an explicit env override (required in production)
     dist_dir_env = os_module.getenv("DESKTOP_DIST_DIR")
     if dist_dir_env:
-        dist_dir = Path(dist_dir_env)
-    else:
-        # Local fallback: <repo-root>/nipuna-desktop/dist
-        dist_dir = Path(__file__).resolve().parents[3] / "nipuna-desktop" / "dist"
+        file_path = Path(dist_dir_env) / filename
+        if file_path.exists():
+            return FileResponse(
+                path=str(file_path),
+                filename=filename,
+                media_type=media_type,
+            )
 
-    file_path = dist_dir / filename
-    if not file_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail=f"Installer not found. Set DESKTOP_DIST_DIR env var or build the desktop app first.",
-        )
-
-    return FileResponse(
-        path=str(file_path),
-        filename=filename,
-        media_type=media_type,
-    )
+    env_override = os_module.getenv(f"DESKTOP_{os_key.upper()}_DOWNLOAD_URL")
+    release_url = (env_override or _DESKTOP_GITHUB_RELEASE_URLS[os_key]).strip()
+    return RedirectResponse(url=release_url, status_code=302)
 
 @router.get("", response_model=IntegrationListResponse)
 async def list_integrations(
