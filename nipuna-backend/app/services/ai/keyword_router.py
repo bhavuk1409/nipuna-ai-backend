@@ -59,7 +59,7 @@ _RAG_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 # Patterns that strongly suggest "live internet search or URL fetch needed".
 _WEB_SEARCH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(search\s+(the\s+)?(web|internet|online)|web\s+search|internet\s+search|google\s+(for\s+)?|look\s+up\s+online|check\s+online|find\s+online)\b", re.IGNORECASE),
+    re.compile(r"\b(search\s+(the\s+)?(web|internet|online)|web\s+search|internet\s+search|search\s+google|google\s+for\s+|look\s+up\s+online|check\s+online|find\s+online)\b", re.IGNORECASE),
     re.compile(r"\b(latest|current|today'?s|recent|live|real[- ]?time)\s+(?:\w+\s+){0,2}(news|price|prices|rate|rates|exchange\s+rate|stock|weather|update|updates|version|release|ceo|rules?|laws?|tax|gst|repo\s+rate|score|scores)\b", re.IGNORECASE),
     re.compile(r"\b(weather\s+in|stock\s+price|share\s+price|exchange\s+rate|usd\s+to\s+inr|eur\s+to\s+inr|bitcoin\s+price|who\s+is\s+the\s+(current\s+|new\s+)?(ceo|president|prime\s+minister)\s+of)\b", re.IGNORECASE),
     re.compile(r"https?://\S+", re.IGNORECASE),

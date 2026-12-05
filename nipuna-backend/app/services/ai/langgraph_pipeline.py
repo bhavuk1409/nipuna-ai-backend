@@ -884,13 +884,15 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
                     tools.append(clean)
                     tool_route_map[fn_name] = (p, fn_name)
 
-        # Always include built-in internet search & URL fetch tools for non-direct routes
-        from app.services.ai.web_search import WEB_SEARCH_TOOLS
-        for web_tool in WEB_SEARCH_TOOLS:
-            clean = _sanitize_tool(web_tool)
-            if clean["name"] not in tool_route_map:
-                tools.append(clean)
-                tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
+        # Include built-in internet search & URL fetch tools for open-ended
+        # ('unknown') queries or when no third-party integrations are connected.
+        if route == "unknown" or not connected_map:
+            from app.services.ai.web_search import WEB_SEARCH_TOOLS
+            for web_tool in WEB_SEARCH_TOOLS:
+                clean = _sanitize_tool(web_tool)
+                if clean["name"] not in tool_route_map:
+                    tools.append(clean)
+                    tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
 
     logger.info(
         "Built tool list: route=%s tools=%d providers=%d",
