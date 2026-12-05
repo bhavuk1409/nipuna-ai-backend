@@ -350,6 +350,14 @@ integrations like Tally, GSTN, Gmail, Slack, Stripe, HubSpot, etc. or the \
 Knowledge Base instead), or for simple greetings and timeless definitions.
 - When answering with `web_search` or `web_fetch_url` results, cite the source \
 URLs using clean Markdown links (`[Source Title](url)`).
+
+DOCUMENT & REPORT GENERATION (`create_document`) RULES:
+- USE `create_document` whenever the user asks to create, generate, export, or \
+download a PDF, Word document (`.docx`), or executive report.
+- Write rich, well-structured Markdown in `content` (using `##` section headings, \
+bullet points, **bold** metrics, and `| Markdown | tables |`).
+- Always include the exact `markdown_link` returned by `create_document` in your \
+final response so the user can download the file directly in chat.
 """
 
 _SYSTEM_VOICE = """\
@@ -734,6 +742,7 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
             "direct_answer": "Preparing response...",
             "rag_only": "Searching knowledge base...",
             "web_search": "Searching the internet...",
+            "doc_gen": "Generating document...",
             "clarify_first": "Checking details...",
             "single_tool": "Checking connected integrations...",
             "multi_tool": "Checking connected integrations...",
@@ -803,6 +812,18 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
             clean = _sanitize_tool(web_tool)
             tools.append(clean)
             tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
+    elif route == "doc_gen":
+        from app.services.ai.document_generator import CREATE_DOCUMENT_TOOLS
+        from app.services.ai.web_search import WEB_SEARCH_TOOLS
+        for doc_tool in CREATE_DOCUMENT_TOOLS:
+            clean = _sanitize_tool(doc_tool)
+            tools.append(clean)
+            tool_route_map[clean["name"]] = ("DOCGEN", doc_tool.get("action", clean["name"]))
+        for web_tool in WEB_SEARCH_TOOLS:
+            clean = _sanitize_tool(web_tool)
+            if clean["name"] not in tool_route_map:
+                tools.append(clean)
+                tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
     else:
         # Prioritize providers explicitly mentioned in the user's query OR whose
         # tools match query keywords so they are never crowded out when many
@@ -894,6 +915,15 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
                     tools.append(clean)
                     tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
 
+        # Include create_document when the query asks for a PDF, Word doc, or report.
+        if route == "unknown" or re.search(r"\b(pdf|docx|word\s+doc|report|export|document)\b", q_lower):
+            from app.services.ai.document_generator import CREATE_DOCUMENT_TOOLS
+            for doc_tool in CREATE_DOCUMENT_TOOLS:
+                clean = _sanitize_tool(doc_tool)
+                if clean["name"] not in tool_route_map:
+                    tools.append(clean)
+                    tool_route_map[clean["name"]] = ("DOCGEN", doc_tool.get("action", clean["name"]))
+
     logger.info(
         "Built tool list: route=%s tools=%d providers=%d",
         route, len(tools), len(connected_map),
@@ -902,6 +932,8 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
     if callback:
         if route == "web_search":
             msg = "Searching the internet..."
+        elif route == "doc_gen":
+            msg = "Preparing document generator..."
         elif connected_map:
             msg = f"Ready with {len(connected_map)} connected integration(s)..."
         else:

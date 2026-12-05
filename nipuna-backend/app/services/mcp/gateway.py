@@ -252,6 +252,9 @@ async def execute_tool(
     if p_upper == "WEB":
         from app.services.ai.web_search import execute_web_action
         return await execute_web_action(action, params)
+    if p_upper == "DOCGEN":
+        from app.services.ai.document_generator import execute_docgen_action
+        return await execute_docgen_action(action, params)
 
     record = await _load_integration_record(db, org_id, p_upper)
     if db is not None and record is None:

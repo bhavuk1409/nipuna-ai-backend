@@ -290,6 +290,44 @@ async def extract_chat_attachment(
 
 
 # ──────────────────────────────────────────────────────────────────
+# GET /chat/documents/{doc_id}/{filename} — signed download for generated docs
+# ──────────────────────────────────────────────────────────────────
+
+@router.get("/documents/{doc_id}/{filename}")
+async def download_generated_document(
+    doc_id: str,
+    filename: str,
+    token: str,
+    exp: int,
+):
+    """Serve a chat-generated PDF, Word (.docx), or Markdown report using a signed token."""
+    import os
+    from fastapi.responses import FileResponse
+    from app.services.ai.document_generator import GENERATED_DOCS_DIR, verify_doc_token
+
+    if not doc_id.isalnum() or os.path.basename(filename) != filename:
+        raise HTTPException(status_code=400, detail="Invalid document path.")
+    if not verify_doc_token(doc_id, filename, token, exp):
+        raise HTTPException(status_code=403, detail="Invalid or expired document download link.")
+
+    file_path = GENERATED_DOCS_DIR / doc_id / filename
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Generated document not found or expired.")
+
+    ext = file_path.suffix.lower()
+    media_map = {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".md": "text/markdown; charset=utf-8",
+    }
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_map.get(ext, "application/octet-stream"),
+        filename=filename,
+    )
+
+
+# ──────────────────────────────────────────────────────────────────
 # POST /chat/send — standard round-trip
 # ──────────────────────────────────────────────────────────────────
 
