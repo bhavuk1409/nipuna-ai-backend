@@ -26,6 +26,7 @@ Route = Literal[
     "single_tool",
     "multi_tool",
     "rag_only",
+    "web_search",
     "clarify_first",
     "unknown",
 ]
@@ -54,6 +55,14 @@ _RAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(policy|handbook|sop|standard operating procedure|guideline|runbook|documentation|doc)\b", re.IGNORECASE),
     re.compile(r"\baccording to (our|the) (manual|docs|handbook|policy)\b", re.IGNORECASE),
     re.compile(r"\bin (our|the) (handbook|docs|documentation)\b", re.IGNORECASE),
+)
+
+# Patterns that strongly suggest "live internet search or URL fetch needed".
+_WEB_SEARCH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(search\s+(the\s+)?(web|internet|online)|web\s+search|internet\s+search|google\s+(for\s+)?|look\s+up\s+online|check\s+online|find\s+online)\b", re.IGNORECASE),
+    re.compile(r"\b(latest|current|today'?s|recent|live|real[- ]?time)\s+(?:\w+\s+){0,2}(news|price|prices|rate|rates|exchange\s+rate|stock|weather|update|updates|version|release|ceo|rules?|laws?|tax|gst|repo\s+rate|score|scores)\b", re.IGNORECASE),
+    re.compile(r"\b(weather\s+in|stock\s+price|share\s+price|exchange\s+rate|usd\s+to\s+inr|eur\s+to\s+inr|bitcoin\s+price|who\s+is\s+the\s+(current\s+|new\s+)?(ceo|president|prime\s+minister)\s+of)\b", re.IGNORECASE),
+    re.compile(r"https?://\S+", re.IGNORECASE),
 )
 
 # Patterns that strongly suggest "ambiguous, ask first".
@@ -275,6 +284,11 @@ def classify(query: str) -> Classification:
     q = query.strip()
     has_conj = _has_multi_conjunction(q)
     hint_count = _provider_hint_count(q)
+
+    # Live internet / URL queries must bypass direct_answer so web_search tools load.
+    for pat in _WEB_SEARCH_PATTERNS:
+        if pat.search(q):
+            return Classification("web_search", f"matched web search pattern: {pat.pattern!r}")
 
     # Pure greetings / definition questions go direct unless the user is asking
     # us to perform a tool/data check (e.g. "hey am i connected to gmail",

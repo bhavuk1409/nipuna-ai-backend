@@ -46,6 +46,8 @@ ENV_TO_FIELD = {
     "COMPOSIO_REDIRECT_URL": "composio_redirect_url",
     "TALLY_MCP_BASE_URL": "tally_mcp_base_url",
     "CORS_EXTRA_ORIGINS": "cors_extra_origins",
+    "TAVILY_API_KEY": "tavily_api_key",
+    "SERPER_API_KEY": "serper_api_key",
 }
 
 
@@ -98,6 +100,8 @@ class Settings(BaseSettings):
     composio_redirect_url: str | None = Field(default=None, alias="COMPOSIO_REDIRECT_URL")
     tally_mcp_base_url: str | None = Field(default=None, alias="TALLY_MCP_BASE_URL")
     cors_extra_origins: str = Field(default="", alias="CORS_EXTRA_ORIGINS")
+    tavily_api_key: str | None = Field(default=None, alias="TAVILY_API_KEY")
+    serper_api_key: str | None = Field(default=None, alias="SERPER_API_KEY")
 
     @property
     def is_production(self) -> bool:

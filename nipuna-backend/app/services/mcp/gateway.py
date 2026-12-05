@@ -249,6 +249,10 @@ async def execute_tool(
     db: AsyncSession | None = None,
 ) -> dict:
     p_upper = (tool_name or "").upper()
+    if p_upper == "WEB":
+        from app.services.ai.web_search import execute_web_action
+        return await execute_web_action(action, params)
+
     record = await _load_integration_record(db, org_id, p_upper)
     if db is not None and record is None:
         return {

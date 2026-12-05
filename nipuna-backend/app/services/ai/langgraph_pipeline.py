@@ -337,6 +337,19 @@ NEVER say any of:
 If the user asks a question and you have a relevant tool, you MUST call the \
 tool before answering. If a tool returns an ERROR, surface the error to the \
 user — never guess around it.
+
+INTERNET SEARCH (`web_search` / `web_fetch_url`) RULES:
+- USE `web_search` when the user asks about live/current events, recent news, \
+real-time prices, exchange rates, stock prices, weather, public company/product/person \
+information, latest tax/GST/RBI/government regulations, external documentation, or \
+explicitly asks to search online.
+- USE `web_fetch_url` when the user pastes an `http(s)://` URL or when you need \
+full details from a URL returned by `web_search`.
+- DO NOT use `web_search` for private workspace/company data (use connected \
+integrations like Tally, GSTN, Gmail, Slack, Stripe, HubSpot, etc. or the \
+Knowledge Base instead), or for simple greetings and timeless definitions.
+- When answering with `web_search` or `web_fetch_url` results, cite the source \
+URLs using clean Markdown links (`[Source Title](url)`).
 """
 
 _SYSTEM_VOICE = """\
@@ -720,6 +733,7 @@ async def node_route(state: GraphState, config: RunnableConfig) -> dict:
         _route_labels = {
             "direct_answer": "Preparing response...",
             "rag_only": "Searching knowledge base...",
+            "web_search": "Searching the internet...",
             "clarify_first": "Checking details...",
             "single_tool": "Checking connected integrations...",
             "multi_tool": "Checking connected integrations...",
@@ -783,6 +797,12 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
 
     if route in ("direct_answer",):
         logger.info("Route direct_answer — skipping tool load.")
+    elif route == "web_search":
+        from app.services.ai.web_search import WEB_SEARCH_TOOLS
+        for web_tool in WEB_SEARCH_TOOLS:
+            clean = _sanitize_tool(web_tool)
+            tools.append(clean)
+            tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
     else:
         # Prioritize providers explicitly mentioned in the user's query OR whose
         # tools match query keywords so they are never crowded out when many
@@ -864,17 +884,26 @@ async def node_build_tools(state: GraphState, config: RunnableConfig) -> dict:
                     tools.append(clean)
                     tool_route_map[fn_name] = (p, fn_name)
 
+        # Always include built-in internet search & URL fetch tools for non-direct routes
+        from app.services.ai.web_search import WEB_SEARCH_TOOLS
+        for web_tool in WEB_SEARCH_TOOLS:
+            clean = _sanitize_tool(web_tool)
+            if clean["name"] not in tool_route_map:
+                tools.append(clean)
+                tool_route_map[clean["name"]] = ("WEB", web_tool.get("action", clean["name"]))
+
     logger.info(
         "Built tool list: route=%s tools=%d providers=%d",
         route, len(tools), len(connected_map),
     )
 
     if callback:
-        msg = (
-            f"Ready with {len(connected_map)} connected integration(s)..."
-            if connected_map
-            else "Preparing response..."
-        )
+        if route == "web_search":
+            msg = "Searching the internet..."
+        elif connected_map:
+            msg = f"Ready with {len(connected_map)} connected integration(s)..."
+        else:
+            msg = "Preparing response..."
         await callback(StreamEvent(
             type="thinking",
             content=msg,

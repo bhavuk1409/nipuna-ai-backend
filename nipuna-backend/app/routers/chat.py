@@ -28,7 +28,7 @@ from app.schemas.chat import AttachmentExtractResponse, ChatRequest, ChatRespons
 from app.services.ai.file_extractor import (
     MAX_UPLOAD_BYTES,
     FileExtractionError,
-    extract_file_for_chat,
+    extract_file_for_chat_async,
 )
 from app.services.ai.langgraph_pipeline import (
     PipelineResult,
@@ -269,7 +269,7 @@ async def extract_chat_attachment(
         )
 
     try:
-        extracted = extract_file_for_chat(
+        extracted = await extract_file_for_chat_async(
             data=data,
             filename=file.filename or "uploaded_file",
             content_type=file.content_type,
