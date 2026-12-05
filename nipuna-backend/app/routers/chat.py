@@ -302,10 +302,16 @@ async def download_generated_document(
 ):
     """Serve a chat-generated PDF, Word (.docx), or Markdown report using a signed token."""
     import os
+    import re
     from fastapi.responses import FileResponse
     from app.services.ai.document_generator import GENERATED_DOCS_DIR, verify_doc_token
 
-    if not doc_id.isalnum() or os.path.basename(filename) != filename:
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_-]+", doc_id or "")
+        or not filename
+        or os.path.basename(filename) != filename
+        or ".." in filename
+    ):
         raise HTTPException(status_code=400, detail="Invalid document path.")
     if not verify_doc_token(doc_id, filename, token, exp):
         raise HTTPException(status_code=403, detail="Invalid or expired document download link.")

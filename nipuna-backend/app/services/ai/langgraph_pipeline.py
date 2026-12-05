@@ -1454,7 +1454,17 @@ async def node_finalize(state: GraphState, config: RunnableConfig) -> dict:
     # Account) before leaving the pipeline, while preserving email addresses so
     # inbox/CRM/invoice lookups remain readable for the authenticated owner.
     safe = redact(final_answer, redact_emails=False)
-    return {"final_answer": safe.text}
+    text_out = safe.text
+
+    # Ensure any generated document download link is preserved verbatim (never mangled by LLM or PII redactor).
+    doc_ev = (state.get("tool_evidence") or {}).get("create_document", "")
+    if doc_ev:
+        m_url = re.search(r'"download_url"\s*:\s*"([^"]+)"', doc_ev)
+        m_link = re.search(r'"markdown_link"\s*:\s*"([^"]+)"', doc_ev)
+        if m_url and m_url.group(1) not in text_out and m_link:
+            text_out = text_out.rstrip() + f"\n\n{m_link.group(1)}"
+
+    return {"final_answer": text_out}
 
 
 # ──────────────────────────────────────────────────────────────────
