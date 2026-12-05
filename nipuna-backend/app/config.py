@@ -48,6 +48,7 @@ ENV_TO_FIELD = {
     "CORS_EXTRA_ORIGINS": "cors_extra_origins",
     "TAVILY_API_KEY": "tavily_api_key",
     "SERPER_API_KEY": "serper_api_key",
+    "BACKEND_PUBLIC_URL": "backend_public_url",
 }
 
 
@@ -102,6 +103,7 @@ class Settings(BaseSettings):
     cors_extra_origins: str = Field(default="", alias="CORS_EXTRA_ORIGINS")
     tavily_api_key: str | None = Field(default=None, alias="TAVILY_API_KEY")
     serper_api_key: str | None = Field(default=None, alias="SERPER_API_KEY")
+    backend_public_url: str | None = Field(default=None, alias="BACKEND_PUBLIC_URL")
 
     @property
     def is_production(self) -> bool:

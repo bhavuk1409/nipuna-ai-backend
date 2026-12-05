@@ -81,16 +81,17 @@ async def test_gateway_and_download_endpoint(tmp_path, monkeypatch):
         db=None,
     )
     res = out["result"]
-    assert res["download_url"].startswith("/api/v1/chat/documents/")
+    assert "/api/v1/chat/documents/" in res["download_url"]
+    path_only = "/api/v1/chat/documents/" + res["download_url"].split("/api/v1/chat/documents/", 1)[1]
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        ok = await ac.get(res["download_url"])
+        ok = await ac.get(path_only)
         assert ok.status_code == 200
         assert ok.headers["content-type"].startswith("application/pdf")
         assert ok.content.startswith(b"%PDF")
 
-        bad = await ac.get(res["download_url"].replace("token=", "token=bad"))
+        bad = await ac.get(path_only.replace("token=", "token=bad"))
         assert bad.status_code == 403
 
 

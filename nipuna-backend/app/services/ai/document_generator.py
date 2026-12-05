@@ -440,7 +440,12 @@ def create_document_artifact(
 
     exp = int(time.time()) + _DOC_TTL_SECONDS
     token = sign_doc_token(doc_id, filename, exp)
-    download_url = f"/api/v1/chat/documents/{doc_id}/{filename}?token={token}&exp={exp}"
+    settings = get_settings()
+    base_url = (
+        (settings.backend_public_url or "").strip().rstrip("/")
+        or ("https://api.nipunaai.in" if settings.is_production else "http://localhost:8001")
+    )
+    download_url = f"{base_url}/api/v1/chat/documents/{doc_id}/{filename}?token={token}&exp={exp}"
 
     return {
         "result": {
